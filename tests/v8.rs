@@ -224,3 +224,46 @@ async fn v8_disposes_each_render_context_even_on_error() {
         assert!(output.status.success() && count == 1, "snapshot={snapshot} {path}: expected one disposal, got {count}\n{trace}");
     }
 }
+
+#[tokio::test]
+async fn v8_runs_foreground_gc_tasks_between_renders() {
+    // Incremental marking advances through foreground tasks that only run when
+    // the embedder pumps the platform. Trace GC in a fresh process, because V8
+    // flags are process-wide, and look for marking finished by such a task.
+    const CHILD: &str = "RUSTJX_TEST_TRACE_GC";
+    const GARBAGE: &str = r#"
+        globalThis.rustjxRender = () => {
+            let keep = [];
+            for (let i = 0; i < 20000; i++) keep.push({ i, s: "row " + i });
+            return '<p>' + keep.length + '</p>';
+        };
+    "#;
+    if std::env::var(CHILD).is_ok() {
+        v8::V8::set_flags_from_string("--trace-gc");
+        let pages = router(app(GARBAGE));
+        for _ in 0..300 {
+            assert_eq!(get(&pages, "/x", "text/html").await.0, StatusCode::OK);
+        }
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "v8_runs_foreground_gc_tasks_between_renders",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let trace =
+        String::from_utf8_lossy(&[&output.stdout[..], &output.stderr[..]].concat()).into_owned();
+    let by_task = trace
+        .lines()
+        .filter(|l| l.contains("finalize incremental marking via task"))
+        .count();
+    assert!(
+        output.status.success() && by_task > 0,
+        "expected marking finished by a foreground task\n{}",
+        &trace[trace.len().saturating_sub(1500)..]
+    );
+}

@@ -1,7 +1,7 @@
 use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, Once, RwLock, mpsc},
+    sync::{Arc, Mutex, Once, OnceLock, RwLock, mpsc},
     thread,
 };
 
@@ -84,6 +84,10 @@ pub(crate) struct Runtime {
 // group. A snapshot creator must not overlap another isolate startup.
 static ISOLATE_STARTUP: RwLock<()> = RwLock::new(());
 
+// The default platform queues foreground tasks per isolate, such as the steps
+// of incremental marking. They run only when the embedder pumps them.
+static PLATFORM: OnceLock<v8::SharedRef<v8::Platform>> = OnceLock::new();
+
 #[cfg(feature = "handlers")]
 pub(crate) fn handler_isolate() -> v8::OwnedIsolate {
     Runtime::initialize_v8();
@@ -95,7 +99,9 @@ impl Runtime {
     fn initialize_v8() {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
-            v8::V8::initialize_platform(v8::new_default_platform(1, false).make_shared());
+            let platform =
+                PLATFORM.get_or_init(|| v8::new_default_platform(1, false).make_shared());
+            v8::V8::initialize_platform(platform.clone());
             v8::V8::initialize();
         });
     }
@@ -201,7 +207,16 @@ impl Runtime {
         // This top-level context is never reused by the next render.
         self.isolate
             .context_disposed_notification(v8::ContextDependants::NoDependants);
+        self.run_pending_tasks();
         result
+    }
+
+    /// Run the foreground tasks V8 posted during the render, such as garbage
+    /// collection steps, without waiting for new ones.
+    fn run_pending_tasks(&mut self) {
+        if let Some(platform) = PLATFORM.get() {
+            while v8::Platform::pump_message_loop(platform, &self.isolate, false) {}
+        }
     }
 
     fn render_in_context(&mut self, json: String) -> Result<RenderedPage, RenderError> {
