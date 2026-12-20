@@ -1,4 +1,22 @@
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+#[test]
+fn new_with_closed_stdin_requires_a_project_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
+        .current_dir(dir.path())
+        .args(["rustjx", "new"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("Pass a project name or enter one at the prompt."),
+        "{stderr}"
+    );
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+}
 
 #[test]
 fn invalid_arguments_explain_the_failure_and_show_usage() {
