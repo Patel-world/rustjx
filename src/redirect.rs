@@ -135,4 +135,20 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::LOCATION], "/done/42?from=edit");
     }
+
+    #[test]
+    fn temporary_and_permanent_redirects_keep_status_and_query() {
+        for (kind, status) in [
+            (RedirectKind::Temporary, StatusCode::TEMPORARY_REDIRECT),
+            (RedirectKind::Permanent, StatusCode::PERMANENT_REDIRECT),
+        ] {
+            let rule = Rule::new("/old/{id}", "/articles/{id}", kind);
+            let response = rule.respond(&"/old/42?ref=home&page=2".parse().unwrap(), "");
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                "/articles/42?ref=home&page=2"
+            );
+        }
+    }
 }
