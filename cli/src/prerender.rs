@@ -61,6 +61,7 @@ struct Manifest {
 #[derive(Deserialize)]
 struct Document {
     digest: String,
+    markdown: Option<String>,
 }
 
 pub fn generate(binary: Option<&str>, origin: &str, paths: &[String]) -> Result<String> {
@@ -104,17 +105,26 @@ pub fn generate(binary: Option<&str>, origin: &str, paths: &[String]) -> Result<
     if docs.pages.is_empty() {
         return Ok(String::new());
     }
-    let digests: BTreeSet<_> = docs.pages.into_values().map(|d| d.digest).collect();
+    let mut names = BTreeSet::new();
+    for doc in docs.pages.into_values() {
+        names.insert((doc.digest.clone(), format!("{}.html", doc.digest)));
+        if let Some(md) = doc.markdown {
+            names.insert((format!("{md}.md"), format!("{md}.md")));
+            if md.len() != 64 || !md.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(error("Invalid Markdown digest in prerender output"));
+            }
+        }
+    }
     let mut files = String::new();
-    for digest in digests {
+    for (key, name) in names {
+        let digest = name.split('.').next().unwrap_or_default();
         if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(error("Invalid document digest in prerender output"));
         }
-        let name = format!("{digest}.html");
         fs::rename(stage.path().join(&name), dir.join(&name))?;
         write!(
             files,
-            "({digest:?},include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"),\"/dist/static/{name}\"))),"
+            "({key:?},include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"),\"/dist/static/{name}\"))),"
         )?;
     }
     let manifest = std::str::from_utf8(&manifest)?;

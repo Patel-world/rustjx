@@ -159,3 +159,19 @@ fn discovery_only_lists_concrete_loader_free_pages() {
         });
     assert_eq!(app.static_paths(), ["/", "/en/about", "/tr/about"]);
 }
+
+#[tokio::test]
+async fn prerender_writes_a_markdown_file_for_every_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "https://example.test".parse::<url::Url>().unwrap();
+    app(Arc::new(AtomicUsize::new(0)))
+        .prerender(url, ["/"], dir.path())
+        .await
+        .unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("manifest.json")).unwrap()).unwrap();
+    let digest = manifest["pages"]["/"]["markdown"].as_str().unwrap();
+    let markdown = std::fs::read_to_string(dir.path().join(format!("{digest}.md"))).unwrap();
+    assert!(markdown.contains("built"), "{markdown}");
+    assert!(!markdown.contains("<script"), "{markdown}");
+}

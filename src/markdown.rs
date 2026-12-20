@@ -1,0 +1,436 @@
+//! Convert a rendered HTML document into Markdown for AI agents.
+use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use url::Url;
+
+/// Elements that carry navigation, scripts or other chrome rather than content.
+const SKIPPED: &[&str] = &[
+    "nav", "aside", "footer", "script", "style", "noscript", "template", "svg", "head", "form",
+    "button", "select", "dialog", "iframe",
+];
+
+/// A converted page: its title and Markdown body.
+pub(crate) struct Page {
+    pub title: String,
+    pub body: String,
+}
+
+/// Convert `html`, resolving relative links against `page_url`.
+pub(crate) fn convert(html: &str, page_url: &Url) -> Page {
+    let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
+    let mut title = String::new();
+    find_title(&dom.document, &mut title);
+    let root = find(&dom.document, "main")
+        .or_else(|| find(&dom.document, "article"))
+        .or_else(|| find(&dom.document, "body"))
+        .unwrap_or_else(|| dom.document.clone());
+    let mut out = Writer {
+        url: page_url,
+        text: String::new(),
+        list: Vec::new(),
+    };
+    out.children(&root);
+    let mut body = tidy(&out.text);
+    if !body.is_empty() && !body.starts_with("# ") && !title.is_empty() {
+        body = format!("# {title}\n\n{body}");
+    }
+    Page { title, body }
+}
+
+fn name(node: &Handle) -> Option<&str> {
+    match &node.data {
+        NodeData::Element { name, .. } => Some(&name.local),
+        _ => None,
+    }
+}
+
+fn attr(node: &Handle, wanted: &str) -> Option<String> {
+    match &node.data {
+        NodeData::Element { attrs, .. } => attrs
+            .borrow()
+            .iter()
+            .find(|a| &*a.name.local == wanted)
+            .map(|a| a.value.to_string()),
+        _ => None,
+    }
+}
+
+fn has_attr(node: &Handle, wanted: &str) -> bool {
+    match &node.data {
+        NodeData::Element { attrs, .. } => attrs.borrow().iter().any(|a| &*a.name.local == wanted),
+        _ => false,
+    }
+}
+
+fn find(node: &Handle, tag: &str) -> Option<Handle> {
+    if name(node) == Some(tag) {
+        return Some(node.clone());
+    }
+    node.children.borrow().iter().find_map(|c| find(c, tag))
+}
+
+fn find_title(node: &Handle, out: &mut String) {
+    if name(node) == Some("title") {
+        for child in node.children.borrow().iter() {
+            if let NodeData::Text { contents } = &child.data {
+                out.push_str(&contents.borrow());
+            }
+        }
+        *out = out.trim().to_owned();
+        return;
+    }
+    for child in node.children.borrow().iter() {
+        if out.is_empty() {
+            find_title(child, out);
+        }
+    }
+}
+
+struct Writer<'a> {
+    url: &'a Url,
+    text: String,
+    /// One entry per open list: `Some(n)` is the next number of an ordered list.
+    list: Vec<Option<usize>>,
+}
+
+impl Writer<'_> {
+    fn children(&mut self, node: &Handle) {
+        for child in node.children.borrow().iter() {
+            self.node(child);
+        }
+    }
+
+    fn block(&mut self) {
+        let t = self.text.trim_end_matches([' ', '\t']).len();
+        self.text.truncate(t);
+        if self.text.is_empty() || self.text.ends_with("\n\n") {
+            return;
+        }
+        self.text.push_str(if self.text.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        });
+    }
+
+    fn inline_text(&self, node: &Handle) -> String {
+        let mut inner = Writer {
+            url: self.url,
+            text: String::new(),
+            list: Vec::new(),
+        };
+        inner.children(node);
+        inner.text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn node(&mut self, node: &Handle) {
+        match &node.data {
+            NodeData::Text { contents } => {
+                let raw = contents.borrow();
+                let mut last_space = self.text.ends_with([' ', '\n']) || self.text.is_empty();
+                for ch in raw.chars() {
+                    if ch.is_whitespace() {
+                        if !last_space {
+                            self.text.push(' ');
+                            last_space = true;
+                        }
+                    } else {
+                        self.text.push(ch);
+                        last_space = false;
+                    }
+                }
+            }
+            NodeData::Element { .. } => self.element(node),
+            NodeData::Document => self.children(node),
+            _ => {}
+        }
+    }
+
+    fn element(&mut self, node: &Handle) {
+        let tag = name(node).unwrap_or_default();
+        if SKIPPED.contains(&tag)
+            || has_attr(node, "data-md-ignore")
+            || has_attr(node, "hidden")
+            || attr(node, "aria-hidden").as_deref() == Some("true")
+        {
+            return;
+        }
+        match tag {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let level = usize::from(tag.as_bytes()[1] - b'0');
+                let content = self.inline_text(node);
+                if !content.is_empty() {
+                    self.block();
+                    self.text
+                        .push_str(&format!("{} {content}\n\n", "#".repeat(level)));
+                }
+            }
+            "p" | "div" | "section" | "article" | "main" | "header" | "figure" | "figcaption"
+            | "details" | "summary" | "address" | "body" | "html" => {
+                self.block();
+                self.children(node);
+                self.block();
+            }
+            "br" => self.text.push_str("  \n"),
+            "hr" => {
+                self.block();
+                self.text.push_str("---\n\n");
+            }
+            "strong" | "b" => self.wrap(node, "**"),
+            "em" | "i" => self.wrap(node, "*"),
+            "del" | "s" => self.wrap(node, "~~"),
+            "code" => {
+                let content = self.inline_text(node);
+                if !content.is_empty() {
+                    let ticks = if content.contains('`') { "``" } else { "`" };
+                    self.text.push_str(&format!("{ticks}{content}{ticks}"));
+                }
+            }
+            "pre" => self.pre(node),
+            "a" => self.link(node),
+            "img" => {
+                if let Some(src) = attr(node, "src").and_then(|s| self.resolve(&s)) {
+                    let alt = attr(node, "alt").unwrap_or_default();
+                    self.text.push_str(&format!("![{alt}]({src})"));
+                }
+            }
+            "ul" | "ol" => {
+                if self.list.is_empty() {
+                    self.block();
+                } else if !self.text.ends_with('\n') {
+                    self.text.push('\n');
+                }
+                let start = (tag == "ol").then(|| {
+                    attr(node, "start")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1)
+                });
+                self.list.push(start);
+                self.children(node);
+                self.list.pop();
+                if self.list.is_empty() {
+                    self.block();
+                }
+            }
+            "li" => {
+                if !self.text.ends_with('\n') {
+                    self.text.push('\n');
+                }
+                let depth = self.list.len().saturating_sub(1);
+                let marker = match self.list.last_mut() {
+                    Some(Some(n)) => {
+                        let m = format!("{n}.");
+                        *n += 1;
+                        m
+                    }
+                    _ => "-".to_owned(),
+                };
+                self.text
+                    .push_str(&format!("{}{marker} ", "  ".repeat(depth)));
+                self.children(node);
+                if !self.text.ends_with('\n') {
+                    self.text.push('\n');
+                }
+            }
+            "blockquote" => {
+                let mut inner = Writer {
+                    url: self.url,
+                    text: String::new(),
+                    list: Vec::new(),
+                };
+                inner.children(node);
+                let quoted = tidy(&inner.text);
+                if !quoted.is_empty() {
+                    self.block();
+                    for line in quoted.lines() {
+                        self.text
+                            .push_str(&format!("> {line}\n").replace("> \n", ">\n"));
+                    }
+                    self.text.push('\n');
+                }
+            }
+            "table" => self.table(node),
+            _ => self.children(node),
+        }
+    }
+
+    fn wrap(&mut self, node: &Handle, mark: &str) {
+        let content = self.inline_text(node);
+        if !content.is_empty() {
+            self.text.push_str(&format!("{mark}{content}{mark}"));
+        }
+    }
+
+    fn resolve(&self, href: &str) -> Option<String> {
+        self.url.join(href.trim()).ok().map(String::from)
+    }
+
+    fn link(&mut self, node: &Handle) {
+        let label = self.inline_text(node);
+        let target = attr(node, "href")
+            .filter(|h| {
+                !h.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("javascript:")
+            })
+            .and_then(|h| self.resolve(&h));
+        match (label.is_empty(), target) {
+            (false, Some(url)) => self.text.push_str(&format!("[{label}]({url})")),
+            (false, None) => self.text.push_str(&label),
+            _ => {}
+        }
+    }
+
+    fn pre(&mut self, node: &Handle) {
+        let code = node
+            .children
+            .borrow()
+            .iter()
+            .find(|c| name(c) == Some("code"))
+            .cloned();
+        let source = code.as_ref().unwrap_or(node);
+        let language = attr(source, "class")
+            .or_else(|| attr(node, "class"))
+            .and_then(|classes| {
+                classes
+                    .split_whitespace()
+                    .find_map(|c| {
+                        c.strip_prefix("language-")
+                            .or_else(|| c.strip_prefix("lang-"))
+                    })
+                    .map(str::to_owned)
+            })
+            .or_else(|| attr(source, "data-language"))
+            .unwrap_or_default();
+        let mut raw = String::new();
+        collect_text(source, &mut raw);
+        let raw = raw.trim_matches('\n');
+        let mut fence = "```".to_owned();
+        while raw.contains(&fence) {
+            fence.push('`');
+        }
+        self.block();
+        self.text
+            .push_str(&format!("{fence}{language}\n{raw}\n{fence}\n\n"));
+    }
+
+    fn table(&mut self, node: &Handle) {
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        let mut header_cells = 0;
+        collect_rows(node, self, &mut rows, &mut header_cells);
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if width == 0 {
+            return;
+        }
+        self.block();
+        for (i, row) in rows.iter().enumerate() {
+            let mut cells = row.clone();
+            cells.resize(width, String::new());
+            self.text.push_str(&format!("| {} |\n", cells.join(" | ")));
+            if i == 0 {
+                self.text
+                    .push_str(&format!("|{}\n", " --- |".repeat(width)));
+            }
+        }
+        self.text.push('\n');
+    }
+}
+
+fn collect_rows(node: &Handle, w: &Writer, rows: &mut Vec<Vec<String>>, header: &mut usize) {
+    for child in node.children.borrow().iter() {
+        match name(child) {
+            Some("tr") => {
+                let mut cells = Vec::new();
+                for cell in child.children.borrow().iter() {
+                    if matches!(name(cell), Some("td" | "th")) {
+                        if name(cell) == Some("th") {
+                            *header += 1;
+                        }
+                        cells.push(w.inline_text(cell).replace('|', "\\|"));
+                    }
+                }
+                rows.push(cells);
+            }
+            Some("thead" | "tbody" | "tfoot") => collect_rows(child, w, rows, header),
+            _ => {}
+        }
+    }
+}
+
+fn collect_text(node: &Handle, out: &mut String) {
+    match &node.data {
+        NodeData::Text { contents } => out.push_str(&contents.borrow()),
+        NodeData::Element { .. } if name(node) == Some("br") => out.push('\n'),
+        _ => {}
+    }
+    for child in node.children.borrow().iter() {
+        collect_text(child, out);
+    }
+}
+
+/// Collapse runs of blank lines (outside fences) and trim the result.
+fn tidy(text: &str) -> String {
+    let mut out = String::new();
+    let mut blank = 0;
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        if !fenced && line.trim().is_empty() {
+            blank += 1;
+            if blank > 1 {
+                continue;
+            }
+            out.push('\n');
+            continue;
+        }
+        blank = 0;
+        out.push_str(if fenced { line } else { line.trim_end() });
+        out.push('\n');
+    }
+    out.trim().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn md(html: &str) -> String {
+        let url = Url::parse("https://example.test/docs/start").unwrap();
+        convert(html, &url).body
+    }
+
+    #[test]
+    fn converts_content_and_drops_chrome() {
+        let out = md(
+            r#"<html><head><title>Guide</title><style>x{}</style></head><body>
+            <nav><a href="/">Home</a></nav>
+            <main><h1>Guide</h1><p>Hello <strong>big</strong> <a href="next">world</a>.</p>
+            <div data-md-ignore>secret</div>
+            <ul><li>one</li><li>two<ol><li>deep</li></ol></li></ul>
+            <pre><code class="language-rust">fn main() {}
+</code></pre>
+            <table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table>
+            </main><footer>bye</footer><script>alert(1)</script></body></html>"#,
+        );
+        assert_eq!(
+            out,
+            "# Guide\n\nHello **big** [world](https://example.test/docs/next).\n\n- one\n- two\n  1. deep\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |"
+        );
+    }
+
+    #[test]
+    fn adds_title_when_body_has_none_and_skips_unsafe_links() {
+        let out = md(
+            r#"<title>T</title><p><a href="javascript:x()">bad</a> <img src="/a.png" alt="pic"></p>"#,
+        );
+        assert_eq!(out, "# T\n\nbad ![pic](https://example.test/a.png)");
+    }
+
+    #[test]
+    fn fences_longer_than_embedded_backticks() {
+        let out = md("<pre><code>a ``` b</code></pre>");
+        assert!(out.starts_with("````\na ``` b\n````"), "{out}");
+    }
+}
