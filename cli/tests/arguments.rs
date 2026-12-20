@@ -224,6 +224,67 @@ fn server_bundle_directory_entry_names_input_and_requires_file() {
 }
 
 #[test]
+fn server_bundle_errors_name_the_rejected_output_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = "export const GET = () => new Response('hello');";
+    std::fs::write(dir.path().join("entry.js"), entry).unwrap();
+
+    for (path, explanation) in [
+        ("build/bundle.txt", "output must end in .js"),
+        ("./entry.js", "output must be separate from the entry file"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
+            .current_dir(dir.path())
+            .args(["server-bundle", "entry.js", path])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(path) && stderr.contains(explanation),
+            "{stderr}"
+        );
+        assert!(!dir.path().join("build").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("entry.js")).unwrap(),
+            entry
+        );
+    }
+}
+
+#[test]
+fn server_bundle_invalid_runtime_names_the_rejected_value() {
+    let dir = tempfile::tempdir().unwrap();
+    for (entry, mode, rejected) in [
+        (
+            "export const GET = () => new Response();",
+            "--runtime=nod",
+            "\"nod\"",
+        ),
+        (
+            "export const GET = () => new Response();",
+            "--runtime=",
+            "\"\"",
+        ),
+        ("export const runtime = 'nod';", "--runtime=auto", "\"nod\""),
+    ] {
+        std::fs::write(dir.path().join("entry.ts"), entry).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
+            .current_dir(dir.path())
+            .args(["server-bundle", "entry.ts", "server.js", mode])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(rejected) && stderr.contains("auto, native or nodejs"),
+            "{stderr}"
+        );
+        assert!(!dir.path().join("server.js").exists());
+    }
+}
+
+#[test]
 fn runtime_selection_is_per_entry() {
     let dir = tempfile::tempdir().unwrap();
     let bundle = |source: &str, mode: &str| {
