@@ -15,4 +15,17 @@ rebuild and serve the app:
 cargo rustjx dev
 ```
 
+## Check TypeScript
+
+From the generated application directory, install the local TypeScript compiler
+and check your TSX changes:
+
+```sh
+npm install --save-dev typescript
+cargo rustjx check
+```
+
+The check uses the application's `tsconfig.json` and reports type errors
+without emitting JavaScript.
+
 [Read the RustJX documentation](https://github.com/RustJX/rustjx#readme).
