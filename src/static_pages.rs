@@ -142,7 +142,7 @@ impl App {
                         html,
                         &public_url.join(path).map_err(io::Error::other)?,
                     );
-                    let text = page.body + "\n";
+                    let text = page + "\n";
                     let md_digest = format!("{:x}", Sha256::digest(text.as_bytes()));
                     publish(dir, &format!("{md_digest}.md"), text.as_bytes())?;
                     Some(md_digest)

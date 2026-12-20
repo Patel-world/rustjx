@@ -9,14 +9,9 @@ const SKIPPED: &[&str] = &[
     "button", "select", "dialog", "iframe",
 ];
 
-/// A converted page: its title and Markdown body.
-pub(crate) struct Page {
-    pub title: String,
-    pub body: String,
-}
-
-/// Convert `html`, resolving relative links against `page_url`.
-pub(crate) fn convert(html: &str, page_url: &Url) -> Page {
+/// Convert `html` to Markdown, resolving relative links against `page_url`.
+/// A page without a leading `#` heading gets its `<title>` as one.
+pub(crate) fn convert(html: &str, page_url: &Url) -> String {
     let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
     let mut title = String::new();
     find_title(&dom.document, &mut title);
@@ -34,7 +29,7 @@ pub(crate) fn convert(html: &str, page_url: &Url) -> Page {
     if !body.is_empty() && !body.starts_with("# ") && !title.is_empty() {
         body = format!("# {title}\n\n{body}");
     }
-    Page { title, body }
+    body
 }
 
 fn name(node: &Handle) -> Option<&str> {
@@ -398,7 +393,7 @@ mod tests {
 
     fn md(html: &str) -> String {
         let url = Url::parse("https://example.test/docs/start").unwrap();
-        convert(html, &url).body
+        convert(html, &url)
     }
 
     #[test]
