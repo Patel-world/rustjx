@@ -50,3 +50,13 @@ test "$first" != "$second"
 ```
 
 Verified: image builds without Bun, serves static `/` + `/about`, and request-time SSR on `/live`.
+
+## Smoke test
+
+To run the checks above automatically, run this from the repository root. It needs Docker and curl.
+
+```sh
+sh examples/pages-docker/smoke-test.sh
+```
+
+It builds the image, starts a container on a free loopback port and requests `/`, `/about` and `/live`. It checks the content of each route and that the timestamp of `/live` changes between two requests. The container is removed when the script ends, also when a check fails, and a failed check prints the logs of the container and exits with a non-zero status.
