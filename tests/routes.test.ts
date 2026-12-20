@@ -44,3 +44,21 @@ test("Windows and POSIX scans build the same nested route and layout tree", () =
   expect(discoverViews(paths.map(path => path.replaceAll("/", "\\")), "\\")).toEqual(expected);
   expect(discoverViews(["a\\b/page.tsx"], "/")[0].route).toBe("/a%5Cb");
 });
+
+test("a custom not-found view inherits the root layout only", () => {
+  const files = ["not-found.tsx", "layout.tsx", "blog/layout.tsx", "blog/page.tsx"];
+  const notFound = discoverViews(files, "/").filter(view => view.route === "#not-found");
+
+  expect(notFound).toEqual([
+    { route: "#not-found", file: "not-found.tsx", layouts: ["layout.tsx"] },
+  ]);
+});
+
+test("a custom not-found view can have no root layout", () => {
+  const files = ["not-found.tsx", "blog/layout.tsx", "blog/page.tsx"];
+  const notFound = discoverViews(files, "/").filter(view => view.route === "#not-found");
+
+  expect(notFound).toEqual([
+    { route: "#not-found", file: "not-found.tsx", layouts: [] },
+  ]);
+});
