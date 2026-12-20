@@ -60,6 +60,18 @@ test("the React build accepts the CLI's static HTML settings", async () => {
 
     await writeFile(file, 'static_html = false\nstatic_path = ["/pricing"]');
     await expect(readConfig(root)).rejects.toThrow("unknown setting static_path");
+
+    await writeFile(file, 'static_html = true\nstatic_paths = []');
+    expect(await readConfig(root)).toEqual({ address: "127.0.0.1:3000", defaultLocale: "en", supportedLocales: [] });
+
+    await writeFile(file, 'static_html = "false"');
+    await expect(readConfig(root)).rejects.toThrow(/\.rustjx\.config.*static_html/);
+
+    await writeFile(file, 'static_paths = "/blog"');
+    await expect(readConfig(root)).rejects.toThrow(/\.rustjx\.config.*static_paths/);
+
+    await writeFile(file, 'static_paths = ["/blog", 2]');
+    await expect(readConfig(root)).rejects.toThrow(/\.rustjx\.config.*static_paths/);
   } finally {
     await rm(root, { force: true, recursive: true });
   }

@@ -57,6 +57,15 @@ export async function readConfig(root: string) {
   for (const key of Object.keys(config)) {
     if (!knownSettings.includes(key)) throw new Error(`.rustjx.config: unknown setting ${key}`);
   }
+  const raw = config as Record<string, unknown>;
+  if ("static_html" in raw && typeof raw.static_html !== "boolean") {
+    throw new Error(".rustjx.config: static_html expects a boolean");
+  }
+  if ("static_paths" in raw) {
+    if (!Array.isArray(raw.static_paths) || !raw.static_paths.every(value => typeof value === "string")) {
+      throw new Error(".rustjx.config: static_paths expects an array of strings");
+    }
+  }
   const i18n = table(config, "i18n", ["default_locale", "supported_locales"]);
   const server = table(config, "server", ["host", "port"]);
   const supported = "supported_locales" in i18n ? i18n.supported_locales : [];
