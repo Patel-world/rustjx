@@ -115,6 +115,52 @@ fn subcommand_help_prints_usage_without_running_the_command() {
 }
 
 #[test]
+fn help_alias_matches_existing_help_without_running_commands() {
+    let cli = env!("CARGO_BIN_EXE_cargo-rustjx");
+    let dir = tempfile::tempdir().unwrap();
+    for (args, equivalent) in [
+        (&["help", "build"][..], &["build", "--help"][..]),
+        (
+            &["rustjx", "help", "build"][..],
+            &["rustjx", "build", "--help"][..],
+        ),
+        (&["help"][..], &["--help"][..]),
+        (&["rustjx", "help"][..], &["rustjx", "--help"][..]),
+    ] {
+        let output = Command::new(cli)
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let expected = Command::new(cli)
+            .current_dir(dir.path())
+            .args(equivalent)
+            .output()
+            .unwrap();
+        assert!(expected.status.success());
+        assert!(output.status.success(), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+        assert_eq!(output.stdout, expected.stdout, "{args:?}");
+    }
+    for args in [
+        &["help", "missing"][..],
+        &["help", "build", "extra"][..],
+        &["rustjx", "help", "esbuild"][..],
+    ] {
+        let output = Command::new(cli)
+            .current_dir(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("unrecognized arguments"), "{stderr}");
+    }
+    assert!(dir.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
 fn bundle_typescript_server_entry() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

@@ -71,10 +71,12 @@ fn main() -> ExitCode {
     if args.first().is_some_and(|arg| arg == "rustjx") {
         args.remove(0);
     }
-    if let [command, flag] = args.as_slice()
-        && matches!(flag.as_str(), "-h" | "--help")
-        && let Some(help) = subcommand_help(command)
-    {
+    let command_help = match args.as_slice() {
+        [alias, command] if alias == "help" => subcommand_help(command),
+        [command, flag] if matches!(flag.as_str(), "-h" | "--help") => subcommand_help(command),
+        _ => None,
+    };
+    if let Some(help) = command_help {
         println!("{help}");
         return ExitCode::SUCCESS;
     }
@@ -84,7 +86,7 @@ fn main() -> ExitCode {
             println!("{HELP}");
             Ok(())
         }
-        [flag] if flag == "--help" || flag == "-h" => {
+        [flag] if matches!(flag.as_str(), "help" | "--help" | "-h") => {
             println!("{HELP}");
             Ok(())
         }
