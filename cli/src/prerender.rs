@@ -68,7 +68,12 @@ fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-pub fn generate(binary: Option<&str>, origin: &str, paths: &[String]) -> Result<String> {
+pub fn generate(
+    binary: Option<&str>,
+    origin: &str,
+    paths: &[String],
+    markdown: &crate::config::Markdown,
+) -> Result<String> {
     let exe = compile(binary, true)?;
     let dir = Path::new("dist/static");
     fs::create_dir_all(dir)?;
@@ -79,6 +84,8 @@ pub fn generate(binary: Option<&str>, origin: &str, paths: &[String]) -> Result<
         .arg(origin)
         .args(paths)
         .env("RUSTJX_ADDR", "127.0.0.1:0")
+        .env("RUSTJX_MARKDOWN", if markdown.enabled { "1" } else { "0" })
+        .env("RUSTJX_MARKDOWN_EXCLUDE", markdown.exclude.join("\n"))
         .spawn()?;
     let started = Instant::now();
     loop {

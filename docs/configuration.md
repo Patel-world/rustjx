@@ -28,6 +28,19 @@ supported_locales = ["en", "pt-BR"]
 | `static_html` | boolean | `true` | Generate static HTML at build time. Set it to `false` to render every page on request. See [Static HTML generation](static-html.md). |
 | `static_paths` | list of strings | `[]` | Extra concrete, public URLs to generate at build time, for routes backed by a loader or a parameter, such as `"/pricing"`. |
 
+## `[markdown]` table
+
+During a production build, RustJX also writes a Markdown version of every generated static page, for AI agents and other tools. Each page is served at the same path with `.md` added, and `/` is served at `/index.md`. A request to the original URL with `Accept: text/markdown` returns the same Markdown. Browsers and `*/*` clients keep receiving HTML, and the pages carry `Vary: Accept`.
+
+| Key | Type | Default | Purpose |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | Generate Markdown for the static pages. |
+| `exclude` | list of strings | `[]` | URL patterns without Markdown. `*` matches within one path segment and `**` matches across segments, so `"/admin/**"` also excludes `/admin`. Each pattern starts with `/`. |
+
+Mark any part of a page with `data-md-ignore` to leave it out of the Markdown. Navigation, footers, scripts, styles and hidden elements are always left out.
+
+A page gets no Markdown when your application already answers the `.md` URL, such as a route registered at `/pricing.md`. Your route keeps serving it, and the build prints a notice.
+
 ## `[server]` table
 
 | Key | Type | Default | Purpose |

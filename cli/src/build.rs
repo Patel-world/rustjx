@@ -288,8 +288,12 @@ pub fn assets(dependencies: packages::Dependencies, production: bool) -> Result<
         if config.static_html {
             let origin =
                 env::var("RUSTJX_PUBLIC_URL").unwrap_or_else(|_| format!("http://{address}"));
-            let built =
-                crate::prerender::generate(binary.as_deref(), &origin, &config.static_paths)?;
+            let built = crate::prerender::generate(
+                binary.as_deref(),
+                &origin,
+                &config.static_paths,
+                &config.markdown,
+            )?;
             if !built.is_empty() {
                 publish(attachment, &format!("|app| app{built}"))?;
             }

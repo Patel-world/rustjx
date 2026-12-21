@@ -10,7 +10,24 @@ pub struct Config {
     pub static_html: bool,
     pub static_paths: Vec<String>,
     pub i18n: Locales,
+    pub markdown: Markdown,
     server: Server,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Markdown {
+    pub enabled: bool,
+    pub exclude: Vec<String>,
+}
+
+impl Default for Markdown {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            exclude: Vec::new(),
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -33,6 +50,7 @@ impl Default for Config {
             static_html: true,
             static_paths: Vec::new(),
             i18n: Locales::default(),
+            markdown: Markdown::default(),
             server: Server::default(),
         }
     }
@@ -63,6 +81,13 @@ impl Config {
                         .all(|b| b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
             }) {
                 return Err(error(format!(".rustjx.config: invalid locale tag {tag:?}")));
+            }
+        }
+        for pattern in &config.markdown.exclude {
+            if !pattern.starts_with('/') || pattern.contains(['\n', '\r']) {
+                return Err(error(format!(
+                    ".rustjx.config: markdown.exclude patterns must start with \"/\", got {pattern:?}"
+                )));
             }
         }
         Ok(config)
@@ -100,6 +125,23 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn markdown_defaults_and_validation() {
+        let config = Config::parse("").unwrap();
+        assert!(config.markdown.enabled && config.markdown.exclude.is_empty());
+        let config =
+            Config::parse("[markdown]\nenabled = false\nexclude = ['/admin/**']").unwrap();
+        assert!(!config.markdown.enabled);
+        assert_eq!(config.markdown.exclude, ["/admin/**"]);
+        for source in [
+            "[markdown]\nexclude = ['admin']",
+            "[markdown]\nexclude = [\"/a\\nb\"]",
+            "[markdown]\nunknown = true",
+        ] {
+            assert!(Config::parse(source).is_err(), "{source}");
+        }
+    }
+
     #[test]
     fn address_accepts_hostnames_and_ip_addresses() {
         let longest_label = "a".repeat(63);

@@ -9,6 +9,71 @@ const SKIPPED: &[&str] = &[
     "button", "select", "dialog", "iframe",
 ];
 
+/// Build-time switches, set by the CLI from `[markdown]` in `.rustjx.config`.
+pub(crate) struct Options {
+    enabled: bool,
+    exclude: Vec<String>,
+}
+
+impl Options {
+    pub(crate) fn from_env() -> Self {
+        Self {
+            enabled: std::env::var("RUSTJX_MARKDOWN").as_deref() != Ok("0"),
+            exclude: std::env::var("RUSTJX_MARKDOWN_EXCLUDE")
+                .map(|v| {
+                    v.lines()
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Whether `path` is eligible for a Markdown rendition.
+    pub(crate) fn wants(&self, path: &str) -> bool {
+        self.enabled
+            && !self.exclude.iter().any(|p| glob(p, path))
+            && !self.exclude.iter().any(|p| glob(p, &url_path(path)))
+    }
+}
+
+/// The URL of the Markdown rendition of `path`: `/` is `/index.md`.
+pub(crate) fn url_path(path: &str) -> String {
+    match path.trim_end_matches('/') {
+        "" => "/index.md".to_owned(),
+        trimmed => format!("{trimmed}.md"),
+    }
+}
+
+/// The page a Markdown URL belongs to: `/docs/start.md` is `/docs/start`.
+pub(crate) fn page_path(url: &str) -> Option<String> {
+    let stem = url.strip_suffix(".md")?;
+    Some(match stem {
+        "/index" => "/".to_owned(),
+        _ => stem.to_owned(),
+    })
+}
+
+/// `*` matches within one segment, `**` across segments. `/a/**` also matches `/a`.
+fn glob(pattern: &str, path: &str) -> bool {
+    fn go(p: &[u8], s: &[u8]) -> bool {
+        match p {
+            [] => s.is_empty(),
+            [b'*', b'*', rest @ ..] => (0..=s.len()).any(|i| go(rest, &s[i..])),
+            [b'*', rest @ ..] => {
+                let end = s.iter().position(|&b| b == b'/').unwrap_or(s.len());
+                (0..=end).any(|i| go(rest, &s[i..]))
+            }
+            [c, rest @ ..] => s.first() == Some(c) && go(rest, &s[1..]),
+        }
+    }
+    go(pattern.as_bytes(), path.as_bytes())
+        || pattern
+            .strip_suffix("/**")
+            .is_some_and(|base| base == path.trim_end_matches('/'))
+}
+
 /// Convert `html` to Markdown, resolving relative links against `page_url`.
 /// A page without a leading `#` heading gets its `<title>` as one.
 pub(crate) fn convert(html: &str, page_url: &Url) -> String {
@@ -461,6 +526,21 @@ mod tests {
             md("<p>a <code>b<i data-md-ignore>c</i></code></p>"),
             "a `b`"
         );
+    }
+
+    #[test]
+    fn exclusion_globs_and_urls() {
+        assert!(glob("/admin/**", "/admin"));
+        assert!(glob("/admin/**", "/admin/users/1"));
+        assert!(!glob("/admin/**", "/administrator"));
+        assert!(glob("/blog/*", "/blog/a"));
+        assert!(!glob("/blog/*", "/blog/a/b"));
+        assert!(glob("/pricing", "/pricing"));
+        assert_eq!(url_path("/"), "/index.md");
+        assert_eq!(url_path("/docs/start"), "/docs/start.md");
+        assert_eq!(page_path("/index.md").as_deref(), Some("/"));
+        assert_eq!(page_path("/docs/start.md").as_deref(), Some("/docs/start"));
+        assert_eq!(page_path("/docs/start"), None);
     }
 
     #[test]

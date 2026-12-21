@@ -104,6 +104,9 @@ impl App {
             public_url: public_url.to_string(),
             pages: BTreeMap::new(),
         };
+        let options = crate::markdown::Options::from_env();
+        let mut taken = app.literal_routes();
+        taken.extend(requested.iter().chain(&discovered).cloned());
         let router = app.try_into_router(public_url.clone())?;
         fs::create_dir_all(dir)?;
         for path in discovered.union(&requested) {
@@ -140,8 +143,15 @@ impl App {
             let bytes = to_bytes(body, usize::MAX).await.map_err(io::Error::other)?;
             let digest = format!("{:x}", Sha256::digest(&bytes));
             publish(dir, &format!("{digest}.html"), &bytes)?;
+            let collides = taken.contains(&crate::markdown::url_path(path));
+            if collides && options.wants(path) {
+                eprintln!(
+                    "No Markdown for {path}: {} is already served",
+                    crate::markdown::url_path(path)
+                );
+            }
             let markdown = match std::str::from_utf8(&bytes) {
-                Ok(html) => {
+                Ok(html) if options.wants(path) && !collides => {
                     let page = crate::markdown::convert(
                         html,
                         &public_url.join(path).map_err(io::Error::other)?,
@@ -151,7 +161,7 @@ impl App {
                     publish(dir, &format!("{md_digest}.md"), text.as_bytes())?;
                     Some(md_digest)
                 }
-                Err(_) => None,
+                _ => None,
             };
             let headers = parts
                 .headers
@@ -180,9 +190,15 @@ impl App {
 }
 
 #[derive(Clone)]
-pub(crate) struct Documents(Arc<BTreeMap<String, (HtmlSource, HeaderMap, u64)>>);
+pub(crate) struct Documents(Arc<BTreeMap<String, Entry>>);
 
-enum HtmlSource {
+struct Entry {
+    html: (Source, u64),
+    markdown: Option<(Source, u64)>,
+    headers: HeaderMap,
+}
+
+enum Source {
     File(PathBuf),
     Embedded(&'static [u8]),
 }
@@ -199,11 +215,16 @@ impl BuiltHtml {
             return Ok(None);
         }
         let files: BTreeMap<_, _> = self.files.iter().copied().collect();
-        Documents::load(manifest, |digest| {
+        Documents::load(manifest, |digest, extension| {
+            let key = if extension == "md" {
+                format!("{digest}.md")
+            } else {
+                digest.to_owned()
+            };
             let bytes = *files
-                .get(digest)
-                .ok_or_else(|| io::Error::other("missing embedded HTML"))?;
-            Ok((HtmlSource::Embedded(bytes), bytes.len() as u64))
+                .get(key.as_str())
+                .ok_or_else(|| io::Error::other("missing embedded document"))?;
+            Ok((Source::Embedded(bytes), bytes.len() as u64))
         })
         .map(Some)
     }
@@ -217,23 +238,28 @@ impl Documents {
                 "static documents belong to a different build or public URL",
             ));
         }
-        Self::load(manifest, |digest| {
-            let file = dir.join(format!("{digest}.html"));
+        Self::load(manifest, |digest, extension| {
+            let file = dir.join(format!("{digest}.{extension}"));
             let size = fs::metadata(&file)?.len();
-            Ok((HtmlSource::File(file), size))
+            Ok((Source::File(file), size))
         })
     }
 
     fn load(
         manifest: Manifest,
-        source: impl Fn(&str) -> io::Result<(HtmlSource, u64)>,
+        source: impl Fn(&str, &str) -> io::Result<(Source, u64)>,
     ) -> io::Result<Self> {
         let mut pages = BTreeMap::new();
         for (path, doc) in manifest.pages {
             if !valid_digest(&doc.digest) || !doc.markdown.as_deref().is_none_or(valid_digest) {
                 return Err(io::Error::other("invalid static document digest"));
             }
-            let (file, size) = source(&doc.digest)?;
+            let html = source(&doc.digest, "html")?;
+            let markdown = doc
+                .markdown
+                .as_deref()
+                .map(|digest| source(digest, "md"))
+                .transpose()?;
             let mut headers = HeaderMap::new();
             for (k, v) in doc.headers {
                 headers.append(
@@ -241,10 +267,76 @@ impl Documents {
                     HeaderValue::from_bytes(&v).map_err(io::Error::other)?,
                 );
             }
-            pages.insert(path, (file, headers, size));
+            pages.insert(
+                path,
+                Entry {
+                    html,
+                    markdown,
+                    headers,
+                },
+            );
         }
         Ok(Self(Arc::new(pages)))
     }
+}
+
+const MARKDOWN_MEDIA_TYPE: &str = "text/markdown; charset=utf-8";
+
+/// True when the client explicitly asks for Markdown and ranks it above HTML.
+/// Wildcards never select Markdown, so browsers and `*/*` clients keep HTML.
+fn prefers_markdown(headers: &HeaderMap) -> bool {
+    let (mut markdown, mut html) = (0.0_f32, 0.0_f32);
+    for value in headers.get_all(header::ACCEPT) {
+        let Ok(value) = value.to_str() else { continue };
+        for range in value.split(',') {
+            let mut parts = range.split(';');
+            let media = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+            let quality = parts
+                .filter_map(|p| p.trim().strip_prefix("q="))
+                .find_map(|q| q.trim().parse::<f32>().ok())
+                .unwrap_or(1.0);
+            match media.as_str() {
+                "text/markdown" => markdown = markdown.max(quality),
+                "text/html" | "text/*" | "*/*" | "application/xhtml+xml" => {
+                    html = html.max(quality)
+                }
+                _ => {}
+            }
+        }
+    }
+    markdown > 0.0 && markdown > html
+}
+
+fn add_vary_accept(headers: &mut HeaderMap) {
+    let present = headers.get_all(header::VARY).iter().any(|v| {
+        v.to_str().map_or(false, |v| {
+            v.split(',').any(|f| {
+                let f = f.trim();
+                f == "*" || f.eq_ignore_ascii_case("accept")
+            })
+        })
+    });
+    if !present {
+        headers.append(header::VARY, HeaderValue::from_static("Accept"));
+    }
+}
+
+async fn respond(source: &Source, size: u64, head: bool, mut headers: HeaderMap) -> Response {
+    let body = if head {
+        Body::empty()
+    } else {
+        match source {
+            Source::Embedded(bytes) => Body::from(*bytes),
+            Source::File(path) => match tokio::fs::read(path).await {
+                Ok(bytes) => Body::from(bytes),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            },
+        }
+    };
+    headers.insert(header::CONTENT_LENGTH, size.into());
+    let mut response = Response::new(body);
+    *response.headers_mut() = headers;
+    response
 }
 
 pub(crate) async fn serve(
@@ -260,25 +352,48 @@ pub(crate) async fn serve(
             v.as_bytes()
                 .eq_ignore_ascii_case(PAGE_MEDIA_TYPE.as_bytes())
         })
-        && let Some((file, headers, size)) = documents.0.get(uri.path())
     {
-        let body = if request.method() == Method::HEAD {
-            Body::empty()
-        } else {
-            match file {
-                HtmlSource::Embedded(bytes) => Body::from(*bytes),
-                HtmlSource::File(path) => match tokio::fs::read(path).await {
-                    Ok(bytes) => Body::from(bytes),
-                    Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-                },
+        let head = request.method() == Method::HEAD;
+        let path = uri.path();
+        if let Some(entry) = documents.0.get(path) {
+            if let Some((source, size)) = &entry.markdown {
+                let mut headers = entry.headers.clone();
+                add_vary_accept(&mut headers);
+                if prefers_markdown(request.headers()) {
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static(MARKDOWN_MEDIA_TYPE),
+                    );
+                    return respond(source, *size, head, headers).await;
+                }
+                let (source, size) = &entry.html;
+                return respond(source, *size, head, headers).await;
             }
-        };
-        let mut response = Response::new(body);
-        *response.headers_mut() = headers.clone();
-        response
-            .headers_mut()
-            .insert(header::CONTENT_LENGTH, (*size).into());
-        return response;
+            let (source, size) = &entry.html;
+            return respond(source, *size, head, entry.headers.clone()).await;
+        }
+        // A generated `.md` URL. Pages and routes the application already
+        // serves at that URL were excluded when the build generated Markdown.
+        if let Some(entry) =
+            crate::markdown::page_path(path).and_then(|page| documents.0.get(&page))
+            && let Some((source, size)) = &entry.markdown
+        {
+            let mut headers = HeaderMap::new();
+            for name in [header::CACHE_CONTROL, header::CONTENT_LANGUAGE] {
+                if let Some(value) = entry.headers.get(&name) {
+                    headers.insert(name, value.clone());
+                }
+            }
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(MARKDOWN_MEDIA_TYPE),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            return respond(source, *size, head, headers).await;
+        }
     }
     next.run(request).await
 }

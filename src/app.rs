@@ -305,6 +305,22 @@ impl App {
         );
     }
 
+    /// Literal routes the application answers itself, including RustJX assets.
+    pub(crate) fn literal_routes(&self) -> BTreeSet<String> {
+        let mut routes: BTreeSet<_> = self
+            .patterns
+            .values()
+            .filter(|route| !route.contains(['{', '}']))
+            .cloned()
+            .collect();
+        routes.extend(
+            [assets::EVENTS, assets::CLIENT, assets::STYLES]
+                .into_iter()
+                .map(str::to_owned),
+        );
+        routes
+    }
+
     /// Concrete loader-free routes, including known locale variants.
     pub fn static_paths(&self) -> Vec<String> {
         let mut paths = BTreeSet::new();
@@ -486,16 +502,19 @@ impl App {
             metadata: self.metadata,
             client_cache: self.client_cache,
         }));
+        let not_found = |page: Page| async move { page.not_found().await };
         let router = match documents {
-            Some(documents) => self.router.layer(axum::middleware::from_fn_with_state(
-                documents,
-                crate::static_pages::serve,
-            )),
-            None => self.router,
+            // Generated `.md` URLs match no route, so the fallback serves them too.
+            Some(documents) => {
+                let layer =
+                    axum::middleware::from_fn_with_state(documents, crate::static_pages::serve);
+                self.router
+                    .layer(layer.clone())
+                    .fallback(axum::handler::Handler::layer(not_found, layer))
+            }
+            None => self.router.fallback(not_found),
         };
-        let pages = router
-            .fallback(|page: Page| async move { page.not_found().await })
-            .with_state(site.clone());
+        let pages = router.with_state(site.clone());
         Ok(self
             .engine
             .layer(Extension(Arc::new(Semaphore::new(self.stream_limit))))
