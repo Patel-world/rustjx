@@ -64,6 +64,10 @@ struct Document {
     markdown: Option<String>,
 }
 
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 pub fn generate(binary: Option<&str>, origin: &str, paths: &[String]) -> Result<String> {
     let exe = compile(binary, true)?;
     let dir = Path::new("dist/static");
@@ -107,20 +111,16 @@ pub fn generate(binary: Option<&str>, origin: &str, paths: &[String]) -> Result<
     }
     let mut names = BTreeSet::new();
     for doc in docs.pages.into_values() {
+        if !valid_digest(&doc.digest) || !doc.markdown.as_deref().is_none_or(valid_digest) {
+            return Err(error("Invalid document digest in prerender output"));
+        }
         names.insert((doc.digest.clone(), format!("{}.html", doc.digest)));
         if let Some(md) = doc.markdown {
             names.insert((format!("{md}.md"), format!("{md}.md")));
-            if md.len() != 64 || !md.bytes().all(|c| c.is_ascii_hexdigit()) {
-                return Err(error("Invalid Markdown digest in prerender output"));
-            }
         }
     }
     let mut files = String::new();
     for (key, name) in names {
-        let digest = name.split('.').next().unwrap_or_default();
-        if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return Err(error("Invalid document digest in prerender output"));
-        }
         fs::rename(stage.path().join(&name), dir.join(&name))?;
         write!(
             files,

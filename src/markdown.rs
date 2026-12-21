@@ -57,7 +57,19 @@ fn has_attr(node: &Handle, wanted: &str) -> bool {
     }
 }
 
+/// True for elements that never contribute content: chrome, hidden nodes and
+/// anything marked `data-md-ignore`. Every traversal must check this.
+fn excluded(node: &Handle) -> bool {
+    name(node).is_some_and(|tag| SKIPPED.contains(&tag))
+        || has_attr(node, "data-md-ignore")
+        || has_attr(node, "hidden")
+        || attr(node, "aria-hidden").as_deref() == Some("true")
+}
+
 fn find(node: &Handle, tag: &str) -> Option<Handle> {
+    if excluded(node) {
+        return None;
+    }
     if name(node) == Some(tag) {
         return Some(node.clone());
     }
@@ -143,11 +155,7 @@ impl Writer<'_> {
 
     fn element(&mut self, node: &Handle) {
         let tag = name(node).unwrap_or_default();
-        if SKIPPED.contains(&tag)
-            || has_attr(node, "data-md-ignore")
-            || has_attr(node, "hidden")
-            || attr(node, "aria-hidden").as_deref() == Some("true")
-        {
+        if excluded(node) {
             return;
         }
         match tag {
@@ -281,7 +289,7 @@ impl Writer<'_> {
             .children
             .borrow()
             .iter()
-            .find(|c| name(c) == Some("code"))
+            .find(|c| name(c) == Some("code") && !excluded(c))
             .cloned();
         let source = code.as_ref().unwrap_or(node);
         let language = attr(source, "class")
@@ -333,11 +341,14 @@ impl Writer<'_> {
 
 fn collect_rows(node: &Handle, w: &Writer, rows: &mut Vec<Vec<String>>, header: &mut usize) {
     for child in node.children.borrow().iter() {
+        if excluded(child) {
+            continue;
+        }
         match name(child) {
             Some("tr") => {
                 let mut cells = Vec::new();
                 for cell in child.children.borrow().iter() {
-                    if matches!(name(cell), Some("td" | "th")) {
+                    if matches!(name(cell), Some("td" | "th")) && !excluded(cell) {
                         if name(cell) == Some("th") {
                             *header += 1;
                         }
@@ -353,6 +364,9 @@ fn collect_rows(node: &Handle, w: &Writer, rows: &mut Vec<Vec<String>>, header: 
 }
 
 fn collect_text(node: &Handle, out: &mut String) {
+    if excluded(node) {
+        return;
+    }
     match &node.data {
         NodeData::Text { contents } => out.push_str(&contents.borrow()),
         NodeData::Element { .. } if name(node) == Some("br") => out.push('\n'),
@@ -421,6 +435,32 @@ mod tests {
             r#"<title>T</title><p><a href="javascript:x()">bad</a> <img src="/a.png" alt="pic"></p>"#,
         );
         assert_eq!(out, "# T\n\nbad ![pic](https://example.test/a.png)");
+    }
+
+    #[test]
+    fn ignore_marker_applies_to_every_part_of_the_document() {
+        // Root, table rows and cells, code blocks and nested code content.
+        assert_eq!(md("<main data-md-ignore>gone</main><p>kept</p>"), "kept");
+        assert_eq!(
+            md("<main hidden>gone</main><article>kept</article>"),
+            "kept"
+        );
+        let table = md("<table><tr><th>A</th><th data-md-ignore>X</th></tr>\
+             <tr data-md-ignore><td>no</td><td>no</td></tr>\
+             <tr><td>1</td><td data-md-ignore>y</td></tr></table>");
+        assert_eq!(table, "| A |\n| --- |\n| 1 |");
+        let code =
+            md("<pre><code>a<span data-md-ignore>SECRET</span><b hidden>H</b>b</code></pre>");
+        assert_eq!(code, "```\nab\n```");
+        assert_eq!(md("<pre data-md-ignore><code>x</code></pre><p>k</p>"), "k");
+        assert_eq!(
+            md("<pre><code data-md-ignore>x</code>tail</pre>"),
+            "```\ntail\n```"
+        );
+        assert_eq!(
+            md("<p>a <code>b<i data-md-ignore>c</i></code></p>"),
+            "a `b`"
+        );
     }
 
     #[test]

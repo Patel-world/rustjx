@@ -175,3 +175,24 @@ async fn prerender_writes_a_markdown_file_for_every_document() {
     assert!(markdown.contains("built"), "{markdown}");
     assert!(!markdown.contains("<script"), "{markdown}");
 }
+
+#[tokio::test]
+async fn static_manifest_rejects_an_invalid_markdown_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "https://example.test".parse::<url::Url>().unwrap();
+    app(Arc::new(AtomicUsize::new(0)))
+        .prerender(url.clone(), ["/"], dir.path())
+        .await
+        .unwrap();
+    let path = dir.path().join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["pages"]["/"]["markdown"] = "../../escape".into();
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert!(
+        app(Arc::new(AtomicUsize::new(0)))
+            .with_static_dir(dir.path())
+            .try_into_router(url)
+            .is_err()
+    );
+}

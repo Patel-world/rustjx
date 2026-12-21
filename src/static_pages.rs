@@ -40,6 +40,10 @@ struct Document {
     headers: Vec<(String, Vec<u8>)>,
 }
 
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn reusable_headers(headers: &HeaderMap) -> bool {
     let varies_by_request = headers.get_all(header::VARY).iter().any(|value| {
         value.to_str().map_or(true, |fields| {
@@ -226,7 +230,7 @@ impl Documents {
     ) -> io::Result<Self> {
         let mut pages = BTreeMap::new();
         for (path, doc) in manifest.pages {
-            if doc.digest.len() != 64 || !doc.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !valid_digest(&doc.digest) || !doc.markdown.as_deref().is_none_or(valid_digest) {
                 return Err(io::Error::other("invalid static document digest"));
             }
             let (file, size) = source(&doc.digest)?;
