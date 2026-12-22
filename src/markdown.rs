@@ -14,7 +14,9 @@ const SKIPPED: &[&str] = &[
 pub(crate) fn convert(html: &str, page_url: &Url) -> String {
     let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
     let mut title = String::new();
-    find_title(&dom.document, &mut title);
+    if let Some(head) = find_head(&dom.document) {
+        find_title(&head, &mut title);
+    }
     let root = find(&dom.document, "main")
         .or_else(|| find(&dom.document, "article"))
         .or_else(|| find(&dom.document, "body"))
@@ -76,6 +78,18 @@ fn find(node: &Handle, tag: &str) -> Option<Handle> {
     node.children.borrow().iter().find_map(|c| find(c, tag))
 }
 
+fn find_head(node: &Handle) -> Option<Handle> {
+    if name(node) == Some("head") {
+        return Some(node.clone());
+    }
+    if name(node) == Some("body") {
+        return None;
+    }
+    node.children.borrow().iter().find_map(find_head)
+}
+
+/// Only called on `<head>`: a `<title>` in the body (e.g. an SVG title) is not
+/// the document title.
 fn find_title(node: &Handle, out: &mut String) {
     if name(node) == Some("title") {
         for child in node.children.borrow().iter() {
@@ -435,6 +449,26 @@ mod tests {
             r#"<title>T</title><p><a href="javascript:x()">bad</a> <img src="/a.png" alt="pic"></p>"#,
         );
         assert_eq!(out, "# T\n\nbad ![pic](https://example.test/a.png)");
+    }
+
+    #[test]
+    fn title_comes_only_from_the_document_head() {
+        // An SVG <title> in an ignored subtree must not become the heading.
+        assert_eq!(
+            md(
+                r#"<body><div data-md-ignore><svg><title>Icon</title></svg></div><p>kept</p></body>"#
+            ),
+            "kept"
+        );
+        // A body SVG <title> is not the document title either.
+        assert_eq!(md("<p>kept</p><svg><title>Icon</title></svg>"), "kept");
+        // The real head title still works.
+        assert_eq!(
+            md(
+                "<head><title>Real</title></head><body><svg><title>Icon</title></svg><p>kept</p></body>"
+            ),
+            "# Real\n\nkept"
+        );
     }
 
     #[test]
