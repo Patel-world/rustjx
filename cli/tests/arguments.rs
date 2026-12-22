@@ -96,6 +96,10 @@ fn help_prints_usage_and_succeeds() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("check"), "unexpected help: {stdout}");
     assert!(
+        stdout.contains("cargo rustjx doctor"),
+        "unexpected help: {stdout}"
+    );
+    assert!(
         stdout.contains("npm install --save-dev typescript"),
         "unexpected help: {stdout}"
     );
@@ -105,7 +109,7 @@ fn help_prints_usage_and_succeeds() {
 fn subcommand_help_prints_usage_without_running_the_command() {
     let cli = env!("CARGO_BIN_EXE_cargo-rustjx");
     let dir = tempfile::tempdir().unwrap();
-    for command in ["new", "build", "check", "dev", "server-bundle"] {
+    for command in ["new", "build", "check", "doctor", "dev", "server-bundle"] {
         for flag in ["-h", "--help"] {
             for cargo_prefix in [true, false] {
                 let mut invocation = Command::new(cli);

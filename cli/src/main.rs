@@ -1,5 +1,6 @@
 mod build;
 mod config;
+mod doctor;
 mod packages;
 mod prerender;
 mod server_bundle;
@@ -45,9 +46,17 @@ struct Node {
     dependencies: Vec<String>,
 }
 
-const BUILTIN_COMMANDS: &[&str] = &["new", "build", "check", "dev", "server-bundle", "esbuild"];
+const BUILTIN_COMMANDS: &[&str] = &[
+    "new",
+    "build",
+    "check",
+    "doctor",
+    "dev",
+    "server-bundle",
+    "esbuild",
+];
 
-const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx check\n       cargo rustjx dev\n       cargo rustjx server-bundle <input.ts> <output.js> [--runtime=auto|native|nodejs]\n       cargo rustjx esbuild [args...]\n\nCommands:\n  new [project-name]   Create a new RustJX application\n  build                Build the application's client assets\n  check                Type-check the application with its tsconfig.json, emitting no JavaScript\n  dev                  Build client assets, then run the application with cargo run\n  server-bundle        Bundle a trusted TypeScript handler for V8\n  esbuild [args...]    Run the esbuild bundled with RustJX, passing it the arguments\n\ncheck runs the application's own TypeScript compiler. If it is not installed,\nadd it as a dev dependency first, for example: npm install --save-dev typescript";
+const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx check\n       cargo rustjx doctor\n       cargo rustjx dev\n       cargo rustjx server-bundle <input.ts> <output.js> [--runtime=auto|native|nodejs]\n       cargo rustjx esbuild [args...]\n\nCommands:\n  new [project-name]   Create a new RustJX application\n  build                Build the application's client assets\n  check                Type-check the application with its tsconfig.json, emitting no JavaScript\n  doctor               Check local application setup offline without making changes\n  dev                  Build client assets, then run the application with cargo run\n  server-bundle        Bundle a trusted TypeScript handler for V8\n  esbuild [args...]    Run the esbuild bundled with RustJX, passing it the arguments\n\ncheck runs the application's own TypeScript compiler. If it is not installed,\nadd it as a dev dependency first, for example: npm install --save-dev typescript";
 
 fn subcommand_help(command: &str) -> Option<&'static str> {
     Some(match command {
@@ -55,6 +64,9 @@ fn subcommand_help(command: &str) -> Option<&'static str> {
         "build" => "Usage: cargo rustjx build\nBuild the application's client assets.",
         "check" => {
             "Usage: cargo rustjx check\nType-check the application without emitting JavaScript."
+        }
+        "doctor" => {
+            "Usage: cargo rustjx doctor\nCheck local application setup offline without making changes."
         }
         "dev" => {
             "Usage: cargo rustjx dev\nBuild client assets, then run the application with cargo run."
@@ -100,6 +112,7 @@ fn main() -> ExitCode {
         [cmd, name] if cmd == "new" => create(name),
         [cmd] if cmd == "build" => build::assets(packages::Dependencies::Installed, true),
         [cmd] if cmd == "check" => check(),
+        [cmd] if cmd == "doctor" => doctor::run(),
         [cmd, args @ ..] if cmd == "esbuild" => packages::esbuild()
             .and_then(|bin| run(Command::new(bin).args(args)).map_err(Into::into)),
         [cmd, input, output] if cmd == "server-bundle" => {
@@ -279,19 +292,28 @@ fn check() -> Result<()> {
             "No tsconfig.json in this directory. Run cargo rustjx check from the application root.",
         ));
     }
-    let args = ["--noEmit", "--pretty", "false", "-p", "tsconfig.json"];
+    let mut tsc = typescript_command().ok_or_else(|| {
+        error(
+            "TypeScript is not installed in this application. Add it as a dev dependency, \
+             for example: npm install --save-dev typescript",
+        )
+    })?;
+    run(tsc.args(["--noEmit", "--pretty", "false", "-p", "tsconfig.json"]))?;
+    Ok(())
+}
+
+fn typescript_command() -> Option<Command> {
     let bin = Path::new("node_modules/.bin").join(if cfg!(windows) { "tsc.cmd" } else { "tsc" });
     if bin.is_file() {
-        return run(Command::new(bin).args(args)).map_err(Into::into);
+        return Some(Command::new(bin));
     }
     let script = Path::new("node_modules/typescript/bin/tsc");
     if script.is_file() {
-        return run(Command::new("node").arg(script).args(args)).map_err(Into::into);
+        let mut node = Command::new("node");
+        node.arg(script);
+        return Some(node);
     }
-    Err(error(
-        "TypeScript is not installed in this application. Add it as a dev dependency, \
-         for example: npm install --save-dev typescript",
-    ))
+    None
 }
 
 fn dev() -> Result<()> {

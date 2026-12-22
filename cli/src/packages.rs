@@ -21,15 +21,22 @@ struct Package {
 type Packages = BTreeMap<String, Package>;
 const STARTER: &[&str] = &["react", "react-dom", "scheduler", "@types/react", "csstype"];
 
+fn is_installed(package: &Package, name: &str, dir: &Path) -> Result<bool> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let version = installed_version(dir)?;
+    if version != package.version {
+        return Err(error(format!(
+            "Expected {name}@{}, found {version}. Install your project's dependencies with its package manager.",
+            package.version
+        )));
+    }
+    Ok(true)
+}
+
 fn install(package: &Package, name: &str, destination: &Path) -> Result<()> {
-    if destination.exists() {
-        let version = installed_version(destination)?;
-        if version != package.version {
-            return Err(error(format!(
-                "Expected {name}@{}, found {version}. Install your project's dependencies with its package manager.",
-                package.version
-            )));
-        }
+    if is_installed(package, name, destination)? {
         return Ok(());
     }
 
@@ -139,11 +146,17 @@ fn package_manager(manifest: &serde_json::Value) -> Result<&'static str> {
     }
 }
 
-pub fn esbuild() -> Result<PathBuf> {
-    let packages: Packages = serde_json::from_str(include_str!("packages.json"))?;
+const ESBUILD_BINARY: &str = if cfg!(windows) {
+    "esbuild.exe"
+} else {
+    "bin/esbuild"
+};
+
+fn esbuild_cache() -> Result<(String, Package, PathBuf)> {
+    let mut packages: Packages = serde_json::from_str(include_str!("packages.json"))?;
     let platform = platform()?;
     let tool = packages
-        .get(&platform)
+        .remove(&platform)
         .ok_or_else(|| error(format!("No pinned esbuild binary for {platform}")))?;
     let cache = env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -152,12 +165,47 @@ pub fn esbuild() -> Result<PathBuf> {
         .join("rustjx")
         .join(format!("esbuild-{}", tool.version))
         .join(&platform);
-    install(tool, &platform, &cache)?;
-    Ok(cache.join(if cfg!(windows) {
-        "esbuild.exe"
-    } else {
-        "bin/esbuild"
-    }))
+    Ok((platform, tool, cache))
+}
+
+pub fn esbuild_cached() -> Result<bool> {
+    let (platform, tool, cache) = esbuild_cache().map_err(|cause| {
+        error(format!(
+            "{cause}. Check the target platform and CARGO_HOME for the esbuild cache."
+        ))
+    })?;
+    // Installer errors reveal the cache path and suggest a repair that does not apply here.
+    let broken = |problem: &str| {
+        error(format!(
+            "Cached esbuild {problem}. Delete rustjx/esbuild-{}/{platform} under CARGO_HOME (default ~/.cargo), then run cargo rustjx build to download it again.",
+            tool.version
+        ))
+    };
+    let cached = is_installed(&tool, &platform, &cache)
+        .map_err(|_| broken("has invalid package metadata"))?;
+    if !cached {
+        return Ok(false);
+    }
+    let binary = cache.join(ESBUILD_BINARY);
+    if !binary.is_file() {
+        return Err(broken("has no executable"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if binary.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(error(
+                "Cached esbuild has no execute permission. Restore execute permissions on the cached binary.",
+            ));
+        }
+    }
+    Ok(true)
+}
+
+pub fn esbuild() -> Result<PathBuf> {
+    let (platform, tool, cache) = esbuild_cache()?;
+    install(&tool, &platform, &cache)?;
+    Ok(cache.join(ESBUILD_BINARY))
 }
 
 // Opt-in bootstrap for a flat npm v3 lock of public, script-free frontend packages.
