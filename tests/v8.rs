@@ -261,9 +261,14 @@ async fn v8_runs_foreground_gc_tasks_between_renders() {
         .lines()
         .filter(|l| l.contains("finalize incremental marking via task"))
         .count();
+    // Start the diagnostic tail on a char boundary so slicing cannot panic.
+    let mut start = trace.len().saturating_sub(1500);
+    while !trace.is_char_boundary(start) {
+        start += 1;
+    }
     assert!(
         output.status.success() && by_task > 0,
         "expected marking finished by a foreground task\n{}",
-        &trace[trace.len().saturating_sub(1500)..]
+        &trace[start..]
     );
 }
