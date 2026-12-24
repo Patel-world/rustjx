@@ -25,13 +25,60 @@ pub(crate) fn convert(html: &str, page_url: &Url) -> String {
         url: page_url,
         text: String::new(),
         list: Vec::new(),
+        text_line: None,
+        inline: false,
     };
     out.children(&root);
     let mut body = tidy(&out.text);
     if !body.is_empty() && !body.starts_with("# ") && !title.is_empty() {
-        body = format!("# {title}\n\n{body}");
+        let mut heading = String::new();
+        escape(&title, &mut heading);
+        body = format!("# {heading}\n\n{body}");
     }
     body
+}
+
+/// Backslash-escape the characters that are Markdown syntax inside a line.
+fn escape(text: &str, out: &mut String) {
+    let mut chars = text.chars().peekable();
+    let mut previous = out.chars().next_back();
+    while let Some(ch) = chars.next() {
+        let next = chars.peek().copied();
+        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let syntax = match ch {
+            '\\' | '`' | '*' | '[' | ']' | '<' => true,
+            // Underscores within a word, as in `snake_case`, are literal.
+            '_' => !(word(previous) && word(next)),
+            '~' => previous == Some('~') || next == Some('~'),
+            '&' => next.is_some_and(|c| c == '#' || c.is_ascii_alphanumeric()),
+            _ => false,
+        };
+        if syntax {
+            out.push('\\');
+        }
+        out.push(ch);
+        previous = Some(ch);
+    }
+}
+
+/// Where to put a backslash so that `line` does not start a heading, quote,
+/// list, rule or fence.
+fn block_marker(line: &str) -> Option<usize> {
+    let ends = |rest: &str| rest.is_empty() || rest.starts_with(' ');
+    let first = line.chars().next()?;
+    match first {
+        '>' => Some(0),
+        '#' => ends(line.trim_start_matches('#')).then_some(0),
+        '-' | '+' => (ends(&line[1..]) || line.starts_with("--")).then_some(0),
+        '=' => line.trim_end().chars().all(|c| c == '=').then_some(0),
+        '~' => line.starts_with("~~~").then_some(0),
+        '0'..='9' => {
+            let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+            let after = rest.strip_prefix(['.', ')'])?;
+            ends(after).then_some(line.len() - rest.len())
+        }
+        _ => None,
+    }
 }
 
 fn name(node: &Handle) -> Option<&str> {
@@ -112,6 +159,10 @@ struct Writer<'a> {
     text: String,
     /// One entry per open list: `Some(n)` is the next number of an ordered list.
     list: Vec<Option<usize>>,
+    /// Where the latest line that begins with page text starts.
+    text_line: Option<usize>,
+    /// The output is placed inside a line, so it cannot start a block.
+    inline: bool,
 }
 
 impl Writer<'_> {
@@ -139,6 +190,8 @@ impl Writer<'_> {
             url: self.url,
             text: String::new(),
             list: Vec::new(),
+            text_line: None,
+            inline: true,
         };
         inner.children(node);
         inner.text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -147,23 +200,37 @@ impl Writer<'_> {
     fn node(&mut self, node: &Handle) {
         match &node.data {
             NodeData::Text { contents } => {
-                let raw = contents.borrow();
-                let mut last_space = self.text.ends_with([' ', '\n']) || self.text.is_empty();
-                for ch in raw.chars() {
-                    if ch.is_whitespace() {
-                        if !last_space {
-                            self.text.push(' ');
-                            last_space = true;
-                        }
-                    } else {
-                        self.text.push(ch);
-                        last_space = false;
-                    }
-                }
+                self.page_text(&contents.borrow());
             }
             NodeData::Element { .. } => self.element(node),
             NodeData::Document => self.children(node),
             _ => {}
+        }
+    }
+
+    /// Write text from the page, escaped so that it is not read as Markdown.
+    fn page_text(&mut self, raw: &str) {
+        let line = self.text.rfind('\n').map_or(0, |i| i + 1);
+        if !self.inline && self.text.len() == line {
+            self.text_line = Some(line);
+        }
+        let mut last_space = self.text.ends_with([' ', '\n']) || self.text.is_empty();
+        let mut collapsed = String::new();
+        for ch in raw.chars() {
+            if !ch.is_whitespace() {
+                collapsed.push(ch);
+                last_space = false;
+            } else if !last_space {
+                collapsed.push(' ');
+                last_space = true;
+            }
+        }
+        escape(&collapsed, &mut self.text);
+        // The marker can be split over several text nodes ("1", then ". ").
+        if self.text_line == Some(line)
+            && let Some(at) = block_marker(&self.text[line..])
+        {
+            self.text.insert(line + at, '\\');
         }
     }
 
@@ -196,18 +263,13 @@ impl Writer<'_> {
             "strong" | "b" => self.wrap(node, "**"),
             "em" | "i" => self.wrap(node, "*"),
             "del" | "s" => self.wrap(node, "~~"),
-            "code" => {
-                let content = self.inline_text(node);
-                if !content.is_empty() {
-                    let ticks = if content.contains('`') { "``" } else { "`" };
-                    self.text.push_str(&format!("{ticks}{content}{ticks}"));
-                }
-            }
+            "code" => self.code(node),
             "pre" => self.pre(node),
             "a" => self.link(node),
             "img" => {
                 if let Some(src) = attr(node, "src").and_then(|s| self.resolve(&s)) {
-                    let alt = attr(node, "alt").unwrap_or_default();
+                    let mut alt = String::new();
+                    escape(&attr(node, "alt").unwrap_or_default(), &mut alt);
                     self.text.push_str(&format!("![{alt}]({src})"));
                 }
             }
@@ -246,6 +308,8 @@ impl Writer<'_> {
                     url: self.url,
                     text: String::new(),
                     list: Vec::new(),
+                    text_line: None,
+                    inline: false,
                 };
                 inner.children(node);
                 let quoted = tidy(&inner.text);
@@ -288,6 +352,8 @@ impl Writer<'_> {
             text: String::new(),
             // Non-empty, so that nested lists stay tight.
             list: vec![None],
+            text_line: None,
+            inline: false,
         };
         render(&mut inner);
         tidy(&inner.text)
@@ -314,6 +380,26 @@ impl Writer<'_> {
         if !content.is_empty() {
             self.text.push_str(&format!("{mark}{content}{mark}"));
         }
+    }
+
+    fn code(&mut self, node: &Handle) {
+        let mut raw = String::new();
+        collect_text(node, &mut raw);
+        let content = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if content.is_empty() {
+            return;
+        }
+        let mut ticks = "`".to_owned();
+        while content.contains(&ticks) {
+            ticks.push('`');
+        }
+        let pad = if content.starts_with('`') || content.ends_with('`') {
+            " "
+        } else {
+            ""
+        };
+        self.text
+            .push_str(&format!("{ticks}{pad}{content}{pad}{ticks}"));
     }
 
     fn resolve(&self, href: &str) -> Option<String> {
@@ -476,7 +562,15 @@ fn tidy(text: &str) -> String {
             continue;
         }
         blank = 0;
-        out.push_str(if fenced { line } else { line.trim_end() });
+        if fenced {
+            out.push_str(line);
+        } else {
+            out.push_str(line.trim_end());
+            // Two trailing spaces are a hard line break (`<br>`).
+            if line.ends_with("  ") {
+                out.push_str("  ");
+            }
+        }
         out.push('\n');
     }
     out.trim().to_owned()
@@ -599,6 +693,43 @@ mod tests {
             md("<blockquote><pre><code>```\nx  \n```</code></pre></blockquote>"),
             "> ````\n> ```\n> x  \n> ```\n> ````"
         );
+    }
+
+    #[test]
+    fn text_that_looks_like_markdown_is_escaped() {
+        for (html, expected) in [
+            ("<p>``` not code</p>", r"\`\`\` not code"),
+            ("<p># no heading</p>", r"\# no heading"),
+            ("<p>- no list</p>", r"\- no list"),
+            ("<p>&gt; no quote</p>", r"\> no quote"),
+            ("<p>1<!-- -->. no list</p>", r"1\. no list"),
+            ("<p>a<br>---</p>", "a  \n\\---"),
+            (
+                "<p>&lt;div&gt; *x* [y](z) _w_</p>",
+                r"\<div> \*x\* \[y\](z) \_w\_",
+            ),
+            ("<p>&amp;copy; a &amp; b</p>", r"\&copy; a & b"),
+        ] {
+            assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn ordinary_text_and_code_are_not_escaped() {
+        assert_eq!(
+            md("<h2>1. Setup</h2><p>snake_case, C#, -5 and 3.5</p>"),
+            "## 1. Setup\n\nsnake_case, C#, -5 and 3.5"
+        );
+        assert_eq!(md("<p><code>a_*[0] &lt;T&gt;</code></p>"), "`a_*[0] <T>`");
+        assert_eq!(md("<p><code>```</code></p>"), "```` ``` ````");
+        assert_eq!(md("<pre><code># *a*</code></pre>"), "```\n# *a*\n```");
+    }
+
+    #[test]
+    fn line_breaks_survive() {
+        assert_eq!(md("<p>a<br>b</p>"), "a  \nb");
+        assert_eq!(md("<ul><li>a <br>b</li></ul>"), "- a  \n  b");
+        assert_eq!(md("<h2>a<br>b</h2>"), "## a b");
     }
 
     #[test]
