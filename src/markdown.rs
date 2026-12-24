@@ -223,7 +223,18 @@ impl Writer<'_> {
                         .unwrap_or(1)
                 });
                 self.list.push(start);
-                self.children(node);
+                for child in node.children.borrow().iter() {
+                    // A list directly inside a list still nests.
+                    if matches!(name(child), Some("ul" | "ol")) {
+                        if !self.text.ends_with('\n') {
+                            self.text.push('\n');
+                        }
+                        let nested = self.render_item(|w| w.node(child));
+                        self.indented("  ", "  ", &nested);
+                    } else {
+                        self.node(child);
+                    }
+                }
                 self.list.pop();
                 if self.list.is_empty() {
                     self.block();
@@ -266,20 +277,31 @@ impl Writer<'_> {
             }
             _ => "-".to_owned(),
         };
+        let content = self.render_item(|w| w.children(node));
+        let indent = " ".repeat(marker.len() + 1);
+        self.indented(&format!("{marker} "), &indent, &content);
+    }
+
+    fn render_item(&self, render: impl FnOnce(&mut Writer)) -> String {
         let mut inner = Writer {
             url: self.url,
             text: String::new(),
             // Non-empty, so that nested lists stay tight.
             list: vec![None],
         };
-        inner.children(node);
-        let indent = " ".repeat(marker.len() + 1);
-        self.text.push_str(&format!("{marker} "));
-        for (i, line) in tidy(&inner.text).lines().enumerate() {
+        render(&mut inner);
+        tidy(&inner.text)
+    }
+
+    /// Append `content` with `first` before its first line and `rest` before
+    /// every other non-empty line.
+    fn indented(&mut self, first: &str, rest: &str, content: &str) {
+        self.text.push_str(first);
+        for (i, line) in content.lines().enumerate() {
             if i > 0 {
                 self.text.push('\n');
                 if !line.is_empty() {
-                    self.text.push_str(&indent);
+                    self.text.push_str(rest);
                 }
             }
             self.text.push_str(line);
@@ -555,6 +577,14 @@ mod tests {
         assert_eq!(
             md("<ul><li><pre><code>a  \n\n\nb</code></pre></li></ul>"),
             "- ```\n  a  \n\n\n  b\n  ```"
+        );
+    }
+
+    #[test]
+    fn a_list_directly_inside_a_list_stays_nested() {
+        assert_eq!(
+            md("<ul><li>a</li><ul><li>b</li></ul><li>c</li></ul>"),
+            "- a\n  - b\n- c"
         );
     }
 
