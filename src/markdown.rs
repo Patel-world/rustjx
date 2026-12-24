@@ -229,26 +229,7 @@ impl Writer<'_> {
                     self.block();
                 }
             }
-            "li" => {
-                if !self.text.ends_with('\n') {
-                    self.text.push('\n');
-                }
-                let depth = self.list.len().saturating_sub(1);
-                let marker = match self.list.last_mut() {
-                    Some(Some(n)) => {
-                        let m = format!("{n}.");
-                        *n += 1;
-                        m
-                    }
-                    _ => "-".to_owned(),
-                };
-                self.text
-                    .push_str(&format!("{}{marker} ", "  ".repeat(depth)));
-                self.children(node);
-                if !self.text.ends_with('\n') {
-                    self.text.push('\n');
-                }
-            }
+            "li" => self.item(node),
             "blockquote" => {
                 let mut inner = Writer {
                     url: self.url,
@@ -269,6 +250,41 @@ impl Writer<'_> {
             "table" => self.table(node),
             _ => self.children(node),
         }
+    }
+
+    /// Render the item on its own, then indent it under its marker so that
+    /// paragraphs and other blocks stay inside the list.
+    fn item(&mut self, node: &Handle) {
+        if !self.text.ends_with('\n') {
+            self.text.push('\n');
+        }
+        let marker = match self.list.last_mut() {
+            Some(Some(n)) => {
+                let m = format!("{n}.");
+                *n += 1;
+                m
+            }
+            _ => "-".to_owned(),
+        };
+        let mut inner = Writer {
+            url: self.url,
+            text: String::new(),
+            // Non-empty, so that nested lists stay tight.
+            list: vec![None],
+        };
+        inner.children(node);
+        let indent = " ".repeat(marker.len() + 1);
+        self.text.push_str(&format!("{marker} "));
+        for (i, line) in tidy(&inner.text).lines().enumerate() {
+            if i > 0 {
+                self.text.push('\n');
+                if !line.is_empty() {
+                    self.text.push_str(&indent);
+                }
+            }
+            self.text.push_str(line);
+        }
+        self.text.push('\n');
     }
 
     fn wrap(&mut self, node: &Handle, mark: &str) {
@@ -391,15 +407,44 @@ fn collect_text(node: &Handle, out: &mut String) {
     }
 }
 
+/// The backtick run that starts `line` (after any quote or list markers) and
+/// the text following it.
+fn backticks(line: &str) -> (usize, &str) {
+    let mut rest = line.trim_start();
+    loop {
+        let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let next = rest
+            .strip_prefix('>')
+            .or_else(|| rest.strip_prefix("- "))
+            .or_else(|| {
+                number
+                    .strip_prefix(". ")
+                    .filter(|_| number.len() < rest.len())
+            });
+        match next {
+            Some(next) => rest = next.trim_start(),
+            None => break,
+        }
+    }
+    let after = rest.trim_start_matches('`');
+    (rest.len() - after.len(), after)
+}
+
 /// Collapse runs of blank lines (outside fences) and trim the result.
 fn tidy(text: &str) -> String {
     let mut out = String::new();
     let mut blank = 0;
-    let mut fenced = false;
+    // Length of the fence that opened the current code block.
+    let mut fence: Option<usize> = None;
     for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            fenced = !fenced;
+        let (ticks, after) = backticks(line);
+        match fence {
+            // A shorter run is part of the code.
+            Some(open) if ticks >= open && after.trim().is_empty() => fence = None,
+            None if ticks >= 3 && !after.contains('`') => fence = Some(ticks),
+            _ => {}
         }
+        let fenced = fence.is_some();
         if !fenced && line.trim().is_empty() {
             blank += 1;
             if blank > 1 {
@@ -494,6 +539,35 @@ mod tests {
         assert_eq!(
             md("<p>a <code>b<i data-md-ignore>c</i></code></p>"),
             "a `b`"
+        );
+    }
+
+    #[test]
+    fn paragraphs_stay_inside_their_list_items() {
+        assert_eq!(
+            md("<ol><li><p>Install</p></li><li><p>Build</p></li></ol>"),
+            "1. Install\n2. Build"
+        );
+        assert_eq!(
+            md("<ol><li><p>One</p><p>Two</p><ul><li><p>sub</p></li></ul></li></ol>"),
+            "1. One\n\n   Two\n\n   - sub"
+        );
+        assert_eq!(
+            md("<ul><li><pre><code>a  \n\n\nb</code></pre></li></ul>"),
+            "- ```\n  a  \n\n\n  b\n  ```"
+        );
+    }
+
+    #[test]
+    fn shorter_inner_fences_do_not_close_a_code_block() {
+        let sample = "```rust\nfn a() {}  \n\n\n\nfn b() {}\n```";
+        assert_eq!(
+            md(&format!("<pre><code>{sample}</code></pre>")),
+            format!("````\n{sample}\n````")
+        );
+        assert_eq!(
+            md("<blockquote><pre><code>```\nx  \n```</code></pre></blockquote>"),
+            "> ````\n> ```\n> x  \n> ```\n> ````"
         );
     }
 
