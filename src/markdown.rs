@@ -9,10 +9,18 @@ const SKIPPED: &[&str] = &[
     "button", "select", "dialog", "iframe",
 ];
 
+/// Link and image targets that are safe to hand on to a reader.
+const SCHEMES: &[&str] = &["http", "https", "mailto", "tel"];
+
+/// Elements nested deeper than this are reduced to their text, which bounds the
+/// recursion below.
+const MAX_DEPTH: usize = 256;
+
 /// Convert `html` to Markdown, resolving relative links against `page_url`.
 /// A page without a leading `#` heading gets its `<title>` as one.
 pub(crate) fn convert(html: &str, page_url: &Url) -> String {
     let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
+    limit_depth(&dom.document);
     let mut title = String::new();
     if let Some(head) = find_head(&dom.document) {
         find_title(&head, &mut title);
@@ -78,6 +86,31 @@ fn block_marker(line: &str) -> Option<usize> {
             ends(after).then_some(line.len() - rest.len())
         }
         _ => None,
+    }
+}
+
+/// Replace everything below `MAX_DEPTH` with its text nodes, without recursing.
+fn limit_depth(root: &Handle) {
+    let mut open = vec![(root.clone(), 0)];
+    while let Some((node, depth)) = open.pop() {
+        if depth < MAX_DEPTH {
+            let children = node.children.borrow();
+            open.extend(children.iter().map(|c| (c.clone(), depth + 1)));
+            continue;
+        }
+        let mut texts = Vec::new();
+        let mut below: Vec<Handle> = node.children.borrow().iter().rev().cloned().collect();
+        while let Some(child) = below.pop() {
+            if excluded(&child) {
+                continue;
+            }
+            if matches!(child.data, NodeData::Text { .. }) {
+                texts.push(child);
+            } else {
+                below.extend(child.children.borrow().iter().rev().cloned());
+            }
+        }
+        *node.children.borrow_mut() = texts;
     }
 }
 
@@ -266,13 +299,7 @@ impl Writer<'_> {
             "code" => self.code(node),
             "pre" => self.pre(node),
             "a" => self.link(node),
-            "img" => {
-                if let Some(src) = attr(node, "src").and_then(|s| self.resolve(&s)) {
-                    let mut alt = String::new();
-                    escape(&attr(node, "alt").unwrap_or_default(), &mut alt);
-                    self.text.push_str(&format!("![{alt}]({src})"));
-                }
-            }
+            "img" => self.image(node),
             "ul" | "ol" => {
                 if self.list.is_empty() {
                     self.block();
@@ -382,6 +409,19 @@ impl Writer<'_> {
         }
     }
 
+    fn image(&mut self, node: &Handle) {
+        let Some(src) = attr(node, "src") else {
+            return;
+        };
+        let mut alt = String::new();
+        escape(&attr(node, "alt").unwrap_or_default(), &mut alt);
+        match self.resolve(&src) {
+            Some(src) => self.text.push_str(&format!("![{alt}]({src})")),
+            // Keep the description of an image whose source is not linkable.
+            None => self.text.push_str(&alt),
+        }
+    }
+
     fn code(&mut self, node: &Handle) {
         let mut raw = String::new();
         collect_text(node, &mut raw);
@@ -403,18 +443,18 @@ impl Writer<'_> {
     }
 
     fn resolve(&self, href: &str) -> Option<String> {
-        self.url.join(href.trim()).ok().map(String::from)
+        // Check the parsed URL: parsing drops tabs, newlines and leading control
+        // characters that would hide a scheme from a string comparison.
+        self.url
+            .join(href)
+            .ok()
+            .filter(|url| SCHEMES.contains(&url.scheme()))
+            .map(String::from)
     }
 
     fn link(&mut self, node: &Handle) {
         let label = self.inline_text(node);
-        let target = attr(node, "href")
-            .filter(|h| {
-                !h.trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("javascript:")
-            })
-            .and_then(|h| self.resolve(&h));
+        let target = attr(node, "href").and_then(|h| self.resolve(&h));
         match (label.is_empty(), target) {
             (false, Some(url)) => self.text.push_str(&format!("[{label}]({url})")),
             (false, None) => self.text.push_str(&label),
@@ -723,6 +763,42 @@ mod tests {
         assert_eq!(md("<p><code>a_*[0] &lt;T&gt;</code></p>"), "`a_*[0] <T>`");
         assert_eq!(md("<p><code>```</code></p>"), "```` ``` ````");
         assert_eq!(md("<pre><code># *a*</code></pre>"), "```\n# *a*\n```");
+    }
+
+    #[test]
+    fn only_safe_link_schemes_are_kept() {
+        for href in [
+            "javascript:x()",
+            "java&#9;script:x()",
+            "java&#10;script:x()",
+            "java&#13;script:x()",
+            "&#1;javascript:x()",
+            " JavaScript:x()",
+            "vbscript:x",
+            "data:text/html,x",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(md(&format!(r#"<a href="{href}">x</a>"#)), "x", "{href}");
+            assert_eq!(md(&format!(r#"<img src="{href}" alt="i">"#)), "i", "{href}");
+        }
+        assert_eq!(
+            md(r#"<a href="mailto:a@b.test">m</a> <a href="tel:+1">t</a>"#),
+            "[m](mailto:a@b.test) [t](tel:+1)"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_pages_do_not_overflow_the_stack() {
+        for tag in ["div", "blockquote", "span"] {
+            let html = format!(
+                "{}deep<b hidden>no</b>{}",
+                format!("<{tag}>").repeat(5_000),
+                format!("</{tag}>").repeat(5_000)
+            );
+            assert!(md(&html).ends_with("deep"), "{tag}");
+        }
+        let list = "<ul><li>".repeat(1_000) + "deep";
+        assert!(md(&list).ends_with("deep"));
     }
 
     #[test]
