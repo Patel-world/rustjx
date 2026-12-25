@@ -12,6 +12,12 @@ const SKIPPED: &[&str] = &[
 /// Link and image targets that are safe to hand on to a reader.
 const SCHEMES: &[&str] = &["http", "https", "mailto", "tel"];
 
+/// Elements that start on their own line.
+const BLOCKS: &[&str] = &["div", "p", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"];
+
+/// Upper bound for `colspan` and `rowspan`.
+const MAX_SPAN: usize = 100;
+
 /// Elements nested deeper than this are reduced to their text, which bounds the
 /// recursion below.
 const MAX_DEPTH: usize = 256;
@@ -31,6 +37,7 @@ pub(crate) fn convert(html: &str, page_url: &Url) -> String {
         text: String::new(),
         list: Vec::new(),
         text_line: None,
+        last_wrap: None,
         inline: false,
     };
     out.children(&root);
@@ -146,7 +153,7 @@ fn has_attr(node: &Handle, wanted: &str) -> bool {
 fn excluded(node: &Handle) -> bool {
     name(node).is_some_and(|tag| SKIPPED.contains(&tag))
         || has_attr(node, "data-md-ignore")
-        || has_attr(node, "hidden")
+        || attr(node, "hidden").is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))
         || attr(node, "aria-hidden").as_deref() == Some("true")
 }
 
@@ -208,11 +215,20 @@ fn find_title(node: &Handle, out: &mut String) {
     }
 }
 
+/// The next number of an ordered list and the step to the one after it.
+#[derive(Clone, Copy)]
+struct Numbering {
+    next: i64,
+    step: i64,
+}
+
 struct Writer<'a> {
     url: &'a Url,
     text: String,
     /// One entry per open list: `Some(n)` is the next number of an ordered list.
-    list: Vec<Option<usize>>,
+    list: Vec<Option<Numbering>>,
+    /// Length of the output and the mark right after an emphasis was closed.
+    last_wrap: Option<(usize, &'static str)>,
     /// Where the latest line that begins with page text starts.
     text_line: Option<usize>,
     /// The output is placed inside a line, so it cannot start a block.
@@ -245,6 +261,7 @@ impl Writer<'_> {
             text: String::new(),
             list: Vec::new(),
             text_line: None,
+            last_wrap: None,
             inline: true,
         };
         inner.children(node);
@@ -315,6 +332,10 @@ impl Writer<'_> {
                 self.text.push_str("---\n\n");
             }
             "strong" | "b" => self.wrap(node, "**"),
+            "sup" => self.tagged(node, "sup"),
+            "sub" => self.tagged(node, "sub"),
+            "input" => self.checkbox(node),
+            "math" => self.math(node),
             "em" | "i" => self.wrap(node, "*"),
             "del" | "s" => self.wrap(node, "~~"),
             "code" => self.code(node),
@@ -327,12 +348,20 @@ impl Writer<'_> {
                 } else if !self.text.ends_with('\n') {
                     self.text.push('\n');
                 }
-                let start = (tag == "ol").then(|| {
-                    attr(node, "start")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1)
+                let numbering = (tag == "ol").then(|| {
+                    let reversed = has_attr(node, "reversed");
+                    let items = || {
+                        let children = node.children.borrow();
+                        children.iter().filter(|c| name(c) == Some("li")).count() as i64
+                    };
+                    Numbering {
+                        next: attr(node, "start")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| if reversed { items() } else { 1 }),
+                        step: if reversed { -1 } else { 1 },
+                    }
                 });
-                self.list.push(start);
+                self.list.push(numbering);
                 for child in node.children.borrow().iter() {
                     // A list directly inside a list still nests.
                     if matches!(name(child), Some("ul" | "ol")) {
@@ -357,6 +386,7 @@ impl Writer<'_> {
                     text: String::new(),
                     list: Vec::new(),
                     text_line: None,
+                    last_wrap: None,
                     inline: false,
                 };
                 inner.children(node);
@@ -383,8 +413,12 @@ impl Writer<'_> {
         }
         let marker = match self.list.last_mut() {
             Some(Some(n)) => {
-                let m = format!("{n}.");
-                *n += 1;
+                if let Some(value) = attr(node, "value").and_then(|v| v.parse().ok()) {
+                    n.next = value;
+                }
+                // Markdown has no negative list numbers.
+                let m = format!("{}.", n.next.max(0));
+                n.next = n.next.saturating_add(n.step);
                 m
             }
             _ => "-".to_owned(),
@@ -401,6 +435,7 @@ impl Writer<'_> {
             // Non-empty, so that nested lists stay tight.
             list: vec![None],
             text_line: None,
+            last_wrap: None,
             inline: false,
         };
         render(&mut inner);
@@ -427,7 +462,7 @@ impl Writer<'_> {
     /// Markdown syntax (`<b>bold </b>next` is `**bold** next`).
     fn spaced(&mut self, node: &Handle, markdown: &str) {
         let mut raw = String::new();
-        collect_text(node, &mut raw);
+        collect_text(node, &mut raw, false);
         self.space_if(raw.starts_with(char::is_whitespace));
         self.text.push_str(markdown);
         self.space_if(raw.ends_with(char::is_whitespace));
@@ -439,12 +474,56 @@ impl Writer<'_> {
         }
     }
 
-    fn wrap(&mut self, node: &Handle, mark: &str) {
-        let mut content = self.inline_text(node);
-        if !content.is_empty() {
-            content = format!("{mark}{content}{mark}");
+    fn wrap(&mut self, node: &Handle, mark: &'static str) {
+        let content = self.inline_text(node);
+        if content.is_empty() {
+            self.spaced(node, "");
+            return;
         }
-        self.spaced(node, &content);
+        let mut raw = String::new();
+        collect_text(node, &mut raw, false);
+        // `<em>a</em><em>b</em>` is one run: `*a**b*` would not parse.
+        if self.last_wrap == Some((self.text.len(), mark)) && !raw.starts_with(char::is_whitespace)
+        {
+            self.text.truncate(self.text.len() - mark.len());
+            self.spaced(node, &format!("{content}{mark}"));
+        } else {
+            self.spaced(node, &format!("{mark}{content}{mark}"));
+        }
+        if !raw.ends_with(char::is_whitespace) {
+            self.last_wrap = Some((self.text.len(), mark));
+        }
+    }
+
+    /// Markdown has no superscript or subscript, so keep the HTML element:
+    /// plain text would turn x² into `x2`.
+    fn tagged(&mut self, node: &Handle, tag: &str) {
+        let content = self.inline_text(node);
+        if content.is_empty() {
+            self.spaced(node, "");
+        } else {
+            self.spaced(node, &format!("<{tag}>{content}</{tag}>"));
+        }
+    }
+
+    fn checkbox(&mut self, node: &Handle) {
+        let kind = attr(node, "type").unwrap_or_default();
+        if kind.eq_ignore_ascii_case("checkbox") || kind.eq_ignore_ascii_case("radio") {
+            let mark = if has_attr(node, "checked") { "x" } else { " " };
+            self.text.push_str(&format!("[{mark}] "));
+        }
+    }
+
+    /// Prefer the TeX source (as emitted by KaTeX and MathJax) over the text of
+    /// the MathML tree, which loses its structure.
+    fn math(&mut self, node: &Handle) {
+        match tex(node).or_else(|| attr(node, "alttext")) {
+            Some(source) if !source.trim().is_empty() => {
+                let source = collapse(&source);
+                self.spaced(node, &format!("${source}$"));
+            }
+            _ => self.children(node),
+        }
     }
 
     fn image(&mut self, node: &Handle) {
@@ -462,7 +541,7 @@ impl Writer<'_> {
 
     fn code(&mut self, node: &Handle) {
         let mut raw = String::new();
-        collect_text(node, &mut raw);
+        collect_text(node, &mut raw, true);
         let content = collapse(&raw);
         if content.is_empty() {
             self.spaced(node, "");
@@ -487,12 +566,30 @@ impl Writer<'_> {
             .join(href)
             .ok()
             .filter(|url| SCHEMES.contains(&url.scheme()))
-            .map(String::from)
+            .map(|url| {
+                let url = String::from(url);
+                if balanced(&url) {
+                    url
+                } else {
+                    url.replace('(', "%28").replace(')', "%29")
+                }
+            })
     }
 
     fn link(&mut self, node: &Handle) {
-        let label = self.inline_text(node);
         let target = attr(node, "href").and_then(|h| self.resolve(&h));
+        if !self.inline
+            && let Some(url) = &target
+            && self.card(node, url)
+        {
+            return;
+        }
+        let mut label = self.inline_text(node);
+        // An icon link is named by its attributes.
+        if label.is_empty() && target.is_some() {
+            let named = attr(node, "aria-label").or_else(|| attr(node, "title"));
+            escape(&collapse(&named.unwrap_or_default()), &mut label);
+        }
         let markdown = match target {
             Some(url) if !label.is_empty() => format!("[{label}]({url})"),
             _ => label,
@@ -500,7 +597,40 @@ impl Writer<'_> {
         self.spaced(node, &markdown);
     }
 
+    /// A link around several blocks: link its first line and keep the rest as
+    /// they are. Returns false for an ordinary inline link.
+    fn card(&mut self, node: &Handle, url: &str) -> bool {
+        if !has_block(node) {
+            return false;
+        }
+        let content = self.render_item(|w| w.children(node));
+        let mut lines = content.lines();
+        let Some(first) = lines.next() else {
+            return false;
+        };
+        let rest: Vec<&str> = lines.collect();
+        if rest.is_empty() {
+            return false;
+        }
+        let title = first.trim_start_matches('#').trim_start();
+        let heading = &first[..first.len() - title.len()];
+        self.block();
+        if title.starts_with(['`', '-', '|', '>']) {
+            self.text.push_str(&format!("{content}\n\n<{url}>"));
+        } else {
+            self.text
+                .push_str(&format!("{heading}[{}]({url})\n", title.trim_end()));
+            self.text.push_str(&rest.join("\n"));
+        }
+        self.block();
+        true
+    }
+
     fn pre(&mut self, node: &Handle) {
+        // A fence cannot be written inside a line.
+        if self.inline {
+            return self.code(node);
+        }
         let code = node
             .children
             .borrow()
@@ -522,7 +652,7 @@ impl Writer<'_> {
             .or_else(|| attr(source, "data-language"))
             .unwrap_or_default();
         let mut raw = String::new();
-        collect_text(source, &mut raw);
+        collect_text(source, &mut raw, true);
         let raw = raw.trim_matches('\n');
         let mut fence = "```".to_owned();
         while raw.contains(&fence) {
@@ -533,10 +663,28 @@ impl Writer<'_> {
             .push_str(&format!("{fence}{language}\n{raw}\n{fence}\n\n"));
     }
 
+    /// The content of a table cell on one line, with `<br>` between blocks.
+    fn cell(&self, node: &Handle) -> String {
+        let mut inner = Writer {
+            url: self.url,
+            text: String::new(),
+            list: Vec::new(),
+            text_line: None,
+            last_wrap: None,
+            inline: true,
+        };
+        inner.children(node);
+        let lines = inner.text.lines().map(str::trim);
+        lines
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("<br>")
+            .replace('|', "\\|")
+    }
+
     fn table(&mut self, node: &Handle) {
-        let mut rows: Vec<Vec<String>> = Vec::new();
-        let mut header_cells = 0;
-        collect_rows(node, self, &mut rows, &mut header_cells);
+        let mut rows = Vec::new();
+        collect_rows(node, self, &mut rows);
         for child in node.children.borrow().iter() {
             if name(child) == Some("caption") && !excluded(child) {
                 self.block();
@@ -544,13 +692,18 @@ impl Writer<'_> {
                 self.block();
             }
         }
-        let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let has_header = rows.first().is_some_and(|r| r.iter().any(|c| c.header));
+        let mut grid = layout(rows);
+        let width = grid.iter().map(Vec::len).max().unwrap_or(0);
         if width == 0 {
             return;
         }
+        // Without header cells the first row is data, not a header.
+        if !has_header {
+            grid.insert(0, Vec::new());
+        }
         self.block();
-        for (i, row) in rows.iter().enumerate() {
-            let mut cells = row.clone();
+        for (i, mut cells) in grid.into_iter().enumerate() {
             cells.resize(width, String::new());
             self.text.push_str(&format!("| {} |\n", cells.join(" | ")));
             if i == 0 {
@@ -562,7 +715,14 @@ impl Writer<'_> {
     }
 }
 
-fn collect_rows(node: &Handle, w: &Writer, rows: &mut Vec<Vec<String>>, header: &mut usize) {
+struct Cell {
+    text: String,
+    header: bool,
+    columns: usize,
+    rows: usize,
+}
+
+fn collect_rows(node: &Handle, w: &Writer, rows: &mut Vec<Vec<Cell>>) {
     for child in node.children.borrow().iter() {
         if excluded(child) {
             continue;
@@ -572,21 +732,68 @@ fn collect_rows(node: &Handle, w: &Writer, rows: &mut Vec<Vec<String>>, header: 
                 let mut cells = Vec::new();
                 for cell in child.children.borrow().iter() {
                     if matches!(name(cell), Some("td" | "th")) && !excluded(cell) {
-                        if name(cell) == Some("th") {
-                            *header += 1;
-                        }
-                        cells.push(w.inline_text(cell).replace('|', "\\|"));
+                        let span = |wanted| {
+                            attr(cell, wanted)
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(1)
+                                .clamp(1, MAX_SPAN)
+                        };
+                        cells.push(Cell {
+                            text: w.cell(cell),
+                            header: name(cell) == Some("th"),
+                            columns: span("colspan"),
+                            rows: span("rowspan"),
+                        });
                     }
                 }
                 rows.push(cells);
             }
-            Some("thead" | "tbody" | "tfoot") => collect_rows(child, w, rows, header),
+            Some("thead" | "tbody" | "tfoot") => collect_rows(child, w, rows),
             _ => {}
         }
     }
 }
 
-fn collect_text(node: &Handle, out: &mut String) {
+/// Place the cells in a grid, leaving the positions covered by a span empty.
+fn layout(rows: Vec<Vec<Cell>>) -> Vec<Vec<String>> {
+    // For each column, how many more rows a cell above still covers.
+    let mut covered: Vec<usize> = Vec::new();
+    let mut grid = Vec::new();
+    for cells in rows {
+        let mut row = Vec::new();
+        let mut cells = cells.into_iter();
+        let mut next = cells.next();
+        let mut column = 0;
+        while next.is_some() || column < covered.len() {
+            if covered.get(column).is_some_and(|left| *left > 0) {
+                covered[column] -= 1;
+                row.push(String::new());
+                column += 1;
+            } else if let Some(cell) = next.take() {
+                for i in 0..cell.columns {
+                    if covered.len() <= column {
+                        covered.push(0);
+                    }
+                    covered[column] = cell.rows - 1;
+                    row.push(if i == 0 {
+                        cell.text.clone()
+                    } else {
+                        String::new()
+                    });
+                    column += 1;
+                }
+                next = cells.next();
+            } else {
+                row.push(String::new());
+                column += 1;
+            }
+        }
+        grid.push(row);
+    }
+    grid
+}
+
+fn collect_text(node: &Handle, out: &mut String, lines: bool) {
     if excluded(node) {
         return;
     }
@@ -595,9 +802,61 @@ fn collect_text(node: &Handle, out: &mut String) {
         NodeData::Element { .. } if name(node) == Some("br") => out.push('\n'),
         _ => {}
     }
-    for child in node.children.borrow().iter() {
-        collect_text(child, out);
+    // Some highlighters put each line of code in its own block element.
+    let line = lines && is_block(node);
+    if line {
+        end_line(out);
     }
+    for child in node.children.borrow().iter() {
+        collect_text(child, out, lines);
+    }
+    if line {
+        end_line(out);
+    }
+}
+
+fn end_line(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+fn is_block(node: &Handle) -> bool {
+    name(node).is_some_and(|tag| BLOCKS.contains(&tag))
+}
+
+fn has_block(node: &Handle) -> bool {
+    node.children
+        .borrow()
+        .iter()
+        .any(|c| !excluded(c) && (is_block(c) || has_block(c)))
+}
+
+/// The TeX annotation inside a `<math>` element.
+fn tex(node: &Handle) -> Option<String> {
+    if name(node) == Some("annotation")
+        && attr(node, "encoding").as_deref() == Some("application/x-tex")
+    {
+        let mut source = String::new();
+        collect_text(node, &mut source, false);
+        return Some(source);
+    }
+    node.children.borrow().iter().find_map(tex)
+}
+
+fn balanced(url: &str) -> bool {
+    let mut open = 0usize;
+    for ch in url.chars() {
+        match ch {
+            '(' => open += 1,
+            ')' => match open.checked_sub(1) {
+                Some(left) => open = left,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    open == 0
 }
 
 /// The backtick run that starts `line` (after any quote or list markers) and
@@ -877,6 +1136,94 @@ mod tests {
         assert_eq!(
             md("<head><title>a\n  b</title></head><img src=\"/i\" alt=\"two\nlines\">"),
             "# a b\n\n![two lines](https://example.test/i)"
+        );
+    }
+
+    #[test]
+    fn code_lines_in_block_elements_stay_separate() {
+        assert_eq!(
+            md("<pre><code><div>a</div><div><span>\n</span></div><div>b</div></code></pre>"),
+            "```\na\n\nb\n```"
+        );
+    }
+
+    #[test]
+    fn superscripts_math_checkboxes_and_emphasis() {
+        assert_eq!(
+            md("<p>x<sup>2</sup> H<sub>2</sub>O</p>"),
+            "x<sup>2</sup> H<sub>2</sub>O"
+        );
+        assert_eq!(
+            md(
+                r#"<math><semantics><mi>x</mi><annotation encoding="application/x-tex">x^2</annotation></semantics></math>"#
+            ),
+            "$x^2$"
+        );
+        assert_eq!(
+            md("<ul><li><input type=checkbox checked> a</li><li><input type=checkbox> b</li></ul>"),
+            "- [x] a\n- [ ] b"
+        );
+        assert_eq!(
+            md("<p><em>a</em><em>b</em> <b>c</b><b>d</b></p>"),
+            "*ab* **cd**"
+        );
+        assert_eq!(md(r#"<div hidden="until-found">found</div>"#), "found");
+    }
+
+    #[test]
+    fn list_numbering_follows_the_page() {
+        assert_eq!(md("<ol reversed><li>a</li><li>b</li></ol>"), "2. a\n1. b");
+        assert_eq!(
+            md(r#"<ol><li value="7">a</li><li>b</li></ol>"#),
+            "7. a\n8. b"
+        );
+    }
+
+    #[test]
+    fn links_around_blocks_icons_and_parentheses() {
+        assert_eq!(
+            md(r#"<a href="/c"><h3>Title</h3><p>Body</p></a>"#),
+            "### [Title](https://example.test/c)\n\nBody"
+        );
+        assert_eq!(
+            md(r#"<a href="/g" aria-label="GitHub"><svg></svg></a>"#),
+            "[GitHub](https://example.test/g)"
+        );
+        assert_eq!(
+            md(r#"<a href="/a)b(">x</a>"#),
+            "[x](https://example.test/a%29b%28)"
+        );
+        assert_eq!(
+            md(r#"<a href="/a_(b)">x</a>"#),
+            "[x](https://example.test/a_(b))"
+        );
+    }
+
+    #[test]
+    fn a_link_around_one_block_stays_inline() {
+        assert_eq!(
+            md(r#"<div><a href="/d"><div>x</div></a>.</div>"#),
+            "[x](https://example.test/d)."
+        );
+    }
+
+    #[test]
+    fn table_cells_headers_and_spans() {
+        assert_eq!(
+            md(
+                "<table><tr><th>A</th><th>B</th></tr><tr><td><ul><li>x</li><li>y</li></ul></td><td><p>p</p><p>q</p></td></tr></table>"
+            ),
+            "| A | B |\n| --- | --- |\n| - x<br>- y | p<br>q |"
+        );
+        assert_eq!(
+            md("<table><tr><td>1</td><td>2</td></tr></table>"),
+            "|  |  |\n| --- | --- |\n| 1 | 2 |"
+        );
+        assert_eq!(
+            md(
+                r#"<table><tr><th rowspan="2">A</th><th colspan="2">B</th></tr><tr><td>c</td><td>d</td></tr></table>"#
+            ),
+            "| A | B |  |\n| --- | --- | --- |\n|  | c | d |"
         );
     }
 
