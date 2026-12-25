@@ -25,10 +25,7 @@ pub(crate) fn convert(html: &str, page_url: &Url) -> String {
     if let Some(head) = find_head(&dom.document) {
         find_title(&head, &mut title);
     }
-    let root = find(&dom.document, "main")
-        .or_else(|| find(&dom.document, "article"))
-        .or_else(|| find(&dom.document, "body"))
-        .unwrap_or_else(|| dom.document.clone());
+    let root = content_root(&dom.document);
     let mut out = Writer {
         url: page_url,
         text: String::new(),
@@ -40,10 +37,15 @@ pub(crate) fn convert(html: &str, page_url: &Url) -> String {
     let mut body = tidy(&out.text);
     if !body.is_empty() && !body.starts_with("# ") && !title.is_empty() {
         let mut heading = String::new();
-        escape(&title, &mut heading);
+        escape(&collapse(&title), &mut heading);
         body = format!("# {heading}\n\n{body}");
     }
     body
+}
+
+/// `text` on one line, with single spaces.
+fn collapse(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Backslash-escape the characters that are Markdown syntax inside a line.
@@ -148,14 +150,33 @@ fn excluded(node: &Handle) -> bool {
         || attr(node, "aria-hidden").as_deref() == Some("true")
 }
 
-fn find(node: &Handle, tag: &str) -> Option<Handle> {
+/// The single `<main>` or, without one, the single `<article>`. A page with
+/// several of them (e.g. a blog index) is converted from its `<body>`.
+fn content_root(document: &Handle) -> Handle {
+    let mut found = Vec::new();
+    find_all(document, "main", &mut found);
+    if found.is_empty() {
+        find_all(document, "article", &mut found);
+    }
+    if found.len() != 1 {
+        found.clear();
+        find_all(document, "body", &mut found);
+    }
+    found.pop().unwrap_or_else(|| document.clone())
+}
+
+/// The outermost `tag` elements that are not excluded.
+fn find_all(node: &Handle, tag: &str, found: &mut Vec<Handle>) {
     if excluded(node) {
-        return None;
+        return;
     }
     if name(node) == Some(tag) {
-        return Some(node.clone());
+        found.push(node.clone());
+        return;
     }
-    node.children.borrow().iter().find_map(|c| find(c, tag))
+    for child in node.children.borrow().iter() {
+        find_all(child, tag, found);
+    }
 }
 
 fn find_head(node: &Handle) -> Option<Handle> {
@@ -283,7 +304,7 @@ impl Writer<'_> {
                 }
             }
             "p" | "div" | "section" | "article" | "main" | "header" | "figure" | "figcaption"
-            | "details" | "summary" | "address" | "body" | "html" => {
+            | "details" | "summary" | "address" | "body" | "html" | "dl" | "dt" | "dd" => {
                 self.block();
                 self.children(node);
                 self.block();
@@ -402,11 +423,28 @@ impl Writer<'_> {
         self.text.push('\n');
     }
 
-    fn wrap(&mut self, node: &Handle, mark: &str) {
-        let content = self.inline_text(node);
-        if !content.is_empty() {
-            self.text.push_str(&format!("{mark}{content}{mark}"));
+    /// Write an inline element, keeping the spaces at its edges outside the
+    /// Markdown syntax (`<b>bold </b>next` is `**bold** next`).
+    fn spaced(&mut self, node: &Handle, markdown: &str) {
+        let mut raw = String::new();
+        collect_text(node, &mut raw);
+        self.space_if(raw.starts_with(char::is_whitespace));
+        self.text.push_str(markdown);
+        self.space_if(raw.ends_with(char::is_whitespace));
+    }
+
+    fn space_if(&mut self, wanted: bool) {
+        if wanted && !self.text.is_empty() && !self.text.ends_with([' ', '\n']) {
+            self.text.push(' ');
         }
+    }
+
+    fn wrap(&mut self, node: &Handle, mark: &str) {
+        let mut content = self.inline_text(node);
+        if !content.is_empty() {
+            content = format!("{mark}{content}{mark}");
+        }
+        self.spaced(node, &content);
     }
 
     fn image(&mut self, node: &Handle) {
@@ -414,7 +452,7 @@ impl Writer<'_> {
             return;
         };
         let mut alt = String::new();
-        escape(&attr(node, "alt").unwrap_or_default(), &mut alt);
+        escape(&collapse(&attr(node, "alt").unwrap_or_default()), &mut alt);
         match self.resolve(&src) {
             Some(src) => self.text.push_str(&format!("![{alt}]({src})")),
             // Keep the description of an image whose source is not linkable.
@@ -425,8 +463,9 @@ impl Writer<'_> {
     fn code(&mut self, node: &Handle) {
         let mut raw = String::new();
         collect_text(node, &mut raw);
-        let content = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        let content = collapse(&raw);
         if content.is_empty() {
+            self.spaced(node, "");
             return;
         }
         let mut ticks = "`".to_owned();
@@ -438,8 +477,7 @@ impl Writer<'_> {
         } else {
             ""
         };
-        self.text
-            .push_str(&format!("{ticks}{pad}{content}{pad}{ticks}"));
+        self.spaced(node, &format!("{ticks}{pad}{content}{pad}{ticks}"));
     }
 
     fn resolve(&self, href: &str) -> Option<String> {
@@ -455,11 +493,11 @@ impl Writer<'_> {
     fn link(&mut self, node: &Handle) {
         let label = self.inline_text(node);
         let target = attr(node, "href").and_then(|h| self.resolve(&h));
-        match (label.is_empty(), target) {
-            (false, Some(url)) => self.text.push_str(&format!("[{label}]({url})")),
-            (false, None) => self.text.push_str(&label),
-            _ => {}
-        }
+        let markdown = match target {
+            Some(url) if !label.is_empty() => format!("[{label}]({url})"),
+            _ => label,
+        };
+        self.spaced(node, &markdown);
     }
 
     fn pre(&mut self, node: &Handle) {
@@ -499,6 +537,13 @@ impl Writer<'_> {
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut header_cells = 0;
         collect_rows(node, self, &mut rows, &mut header_cells);
+        for child in node.children.borrow().iter() {
+            if name(child) == Some("caption") && !excluded(child) {
+                self.block();
+                self.children(child);
+                self.block();
+            }
+        }
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
         if width == 0 {
             return;
@@ -799,6 +844,40 @@ mod tests {
         }
         let list = "<ul><li>".repeat(1_000) + "deep";
         assert!(md(&list).ends_with("deep"));
+    }
+
+    #[test]
+    fn several_articles_are_all_kept() {
+        for tag in ["article", "main"] {
+            let html = format!("<nav>n</nav><{tag}>one</{tag}><{tag}>two</{tag}>");
+            assert_eq!(md(&html), "one\n\ntwo", "{tag}");
+        }
+        assert_eq!(md("<p>out</p><article>in</article>"), "in");
+    }
+
+    #[test]
+    fn spaces_at_the_edges_of_inline_elements_are_kept() {
+        assert_eq!(
+            md("<p>a<strong> bold </strong>next <em>x </em> y</p>"),
+            "a **bold** next *x* y"
+        );
+        assert_eq!(
+            md("<p><a href=\"/l\">link </a>and<code> c </code>end<b> </b>.</p>"),
+            "[link](https://example.test/l) and `c` end ."
+        );
+    }
+
+    #[test]
+    fn captions_definitions_and_multiline_attributes() {
+        assert_eq!(
+            md("<table><caption># Cap</caption><tr><th>A</th></tr></table>"),
+            "\\# Cap\n\n| A |\n| --- |"
+        );
+        assert_eq!(md("<dl><dt>Term</dt><dd>Def</dd></dl>"), "Term\n\nDef");
+        assert_eq!(
+            md("<head><title>a\n  b</title></head><img src=\"/i\" alt=\"two\nlines\">"),
+            "# a b\n\n![two lines](https://example.test/i)"
+        );
     }
 
     #[test]
