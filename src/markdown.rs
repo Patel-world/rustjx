@@ -25,7 +25,7 @@ const MAX_SPAN: usize = 100;
 const MAX_DEPTH: usize = 256;
 
 /// Convert `html` to Markdown, resolving relative links against `page_url`.
-/// A page without a leading `#` heading gets its `<title>` as one.
+/// A page without an `<h1>` gets its `<title>` as one.
 pub(crate) fn convert(html: &str, page_url: &Url) -> String {
     let dom = parse_document(RcDom::default(), ParseOpts::default()).one(html);
     limit_depth(&dom.document);
@@ -52,7 +52,10 @@ pub(crate) fn convert(html: &str, page_url: &Url) -> String {
     };
     out.children(&root);
     let mut body = tidy(&out.text);
-    if !body.is_empty() && !body.starts_with("# ") && !title.is_empty() {
+    let mut headings = Vec::new();
+    find_all(&root, "h1", &mut headings);
+    let has_heading = headings.iter().any(|h| !out.heading_text(h).is_empty());
+    if !body.is_empty() && !has_heading && !title.is_empty() {
         let mut heading = String::new();
         escape(&collapse(&title), &mut heading);
         body = format!("# {heading}\n\n{body}");
@@ -185,8 +188,12 @@ fn has_attr(node: &Handle, wanted: &str) -> bool {
 /// True for elements that never contribute content: chrome, hidden nodes and
 /// anything marked `data-md-ignore`. Every traversal must check this.
 fn excluded(node: &Handle) -> bool {
-    name(node).is_some_and(|tag| SKIPPED.contains(&tag))
-        || has_attr(node, "data-md-ignore")
+    name(node).is_some_and(|tag| SKIPPED.contains(&tag)) || marked(node)
+}
+
+/// True for hidden nodes and anything marked `data-md-ignore`.
+fn marked(node: &Handle) -> bool {
+    has_attr(node, "data-md-ignore")
         || attr(node, "hidden").is_some_and(|v| !v.eq_ignore_ascii_case("until-found"))
         || attr(node, "aria-hidden").as_deref() == Some("true")
 }
@@ -302,6 +309,19 @@ impl Writer<'_> {
         inner.text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// Accordions wrap the whole heading in a button, which is content there.
+    fn heading_text(&self, node: &Handle) -> String {
+        let text = self.inline_text(node);
+        if !text.is_empty() {
+            return text;
+        }
+        let children = node.children.borrow();
+        let mut buttons = children
+            .iter()
+            .filter(|c| name(c) == Some("button") && !marked(c));
+        buttons.next().map_or(text, |b| self.inline_text(b))
+    }
+
     fn node(&mut self, node: &Handle) {
         match &node.data {
             NodeData::Text { contents } => {
@@ -347,7 +367,7 @@ impl Writer<'_> {
         match tag {
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 let level = usize::from(tag.as_bytes()[1] - b'0');
-                let content = self.inline_text(node);
+                let content = self.heading_text(node);
                 if !content.is_empty() {
                     self.block();
                     self.text
@@ -847,8 +867,17 @@ fn collect_text(node: &Handle, out: &mut String, lines: bool) {
     if line {
         end_line(out);
     }
+    // Others use one `<span class="line">` per line, laid out as blocks by CSS
+    // and not always with a line break in between.
+    let mut open_line = false;
     for child in node.children.borrow().iter() {
+        let line_span = lines && is_line_span(child);
+        if line_span && open_line {
+            out.push('\n');
+        }
+        let start = out.len();
         collect_text(child, out, lines);
+        open_line = line_span && !out[start..].ends_with('\n');
     }
     if line {
         end_line(out);
@@ -859,6 +888,13 @@ fn end_line(out: &mut String) {
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
+}
+
+fn is_line_span(node: &Handle) -> bool {
+    name(node) == Some("span")
+        && !excluded(node)
+        && (has_attr(node, "data-line")
+            || attr(node, "class").is_some_and(|c| c.split_whitespace().any(|c| c == "line")))
 }
 
 fn is_blank(node: &Handle) -> bool {
@@ -1195,6 +1231,50 @@ mod tests {
         assert_eq!(
             md("<div data-md-ignore><title>No</title></div><p>post</p>"),
             "post"
+        );
+    }
+
+    #[test]
+    fn line_spans_without_line_breaks_stay_separate() {
+        let line = |text: &str| format!("<span class=\"line\"><span>{text}</span></span>");
+        for (between, class) in [("", "adjacent"), ("\n", "separated")] {
+            let code = [line("npm create"), line(""), line("cd app")].join(between);
+            assert_eq!(
+                md(&format!("<pre class=\"shiki\"><code>{code}</code></pre>")),
+                "```\nnpm create\n\ncd app\n```",
+                "{class}"
+            );
+        }
+        assert_eq!(
+            md(
+                "<pre><code><span data-line=\"\">a\n</span><span data-line=\"\">b</span></code></pre>"
+            ),
+            "```\na\nb\n```"
+        );
+    }
+
+    #[test]
+    fn accordion_headings_keep_their_button_text() {
+        assert_eq!(
+            md("<h3><button>Can I cancel?<svg></svg></button></h3><div>Yes.</div>"),
+            "### Can I cancel?\n\nYes."
+        );
+        assert_eq!(md("<h2>Setup <button>Copy</button></h2>"), "## Setup");
+        assert_eq!(
+            md("<h3><button data-md-ignore>No</button></h3><p>a</p>"),
+            "a"
+        );
+    }
+
+    #[test]
+    fn the_title_is_not_added_next_to_an_h1() {
+        assert_eq!(
+            md("<head><title>Install | Docs</title></head><p>Version 3</p><h1>Install</h1>"),
+            "Version 3\n\n# Install"
+        );
+        assert_eq!(
+            md("<head><title>Docs</title></head><h1 hidden>x</h1><h1></h1><p>a</p>"),
+            "# Docs\n\na"
         );
     }
 
