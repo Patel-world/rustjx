@@ -33,6 +33,14 @@ pub(crate) fn convert(html: &str, page_url: &Url) -> String {
     if let Some(head) = find_head(&dom.document) {
         find_title(&head, &mut title);
     }
+    if title.is_empty() {
+        // React renders a component's `<title>` in place, inside the body.
+        let mut found = Vec::new();
+        find_all(&dom.document, "title", &mut found);
+        if let Some(node) = found.first() {
+            find_title(node, &mut title);
+        }
+    }
     let root = content_root(&dom.document);
     let mut out = Writer {
         url: page_url,
@@ -222,8 +230,8 @@ fn find_head(node: &Handle) -> Option<Handle> {
     node.children.borrow().iter().find_map(find_head)
 }
 
-/// Only called on `<head>`: a `<title>` in the body (e.g. an SVG title) is not
-/// the document title.
+/// Called on `<head>` or on a `<title>` outside excluded subtrees: the title of
+/// an SVG is not the document title.
 fn find_title(node: &Handle, out: &mut String) {
     if name(node) == Some("title") {
         for child in node.children.borrow().iter() {
@@ -353,6 +361,8 @@ impl Writer<'_> {
                 self.block();
             }
             "br" => self.text.push_str("  \n"),
+            // Metadata, see `convert`.
+            "title" => {}
             "hr" => {
                 self.block();
                 self.text.push_str("---\n\n");
@@ -1168,6 +1178,24 @@ mod tests {
         ] {
             assert_eq!(md(html), expected, "{html}");
         }
+    }
+
+    #[test]
+    fn a_title_rendered_in_the_body_is_the_page_title() {
+        // React 19 leaves `<title>` inside the root element on the server.
+        let page = |head: &str, body: &str| {
+            md(&format!(
+                "<head>{head}</head><body><div id=\"root\"><title>Blog</title>{body}</div></body>"
+            ))
+        };
+        assert_eq!(page("", "<p>post</p>"), "# Blog\n\npost");
+        assert_eq!(page("", "<main><p>post</p></main>"), "# Blog\n\npost");
+        assert_eq!(page("", "<h1>Own</h1><p>post</p>"), "# Own\n\npost");
+        assert_eq!(page("<title>Head</title>", "<p>post</p>"), "# Head\n\npost");
+        assert_eq!(
+            md("<div data-md-ignore><title>No</title></div><p>post</p>"),
+            "post"
+        );
     }
 
     #[test]
