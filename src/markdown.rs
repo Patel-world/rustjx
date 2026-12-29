@@ -1,6 +1,8 @@
 //! Convert a rendered HTML document into Markdown for AI agents.
+use std::cell::RefCell;
+
 use html5ever::{ParseOpts, parse_document, tendril::TendrilSink};
-use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use markup5ever_rcdom::{Handle, Node, NodeData, RcDom};
 use url::Url;
 
 /// Elements that carry navigation, scripts or other chrome rather than content.
@@ -99,6 +101,7 @@ fn block_marker(line: &str) -> Option<usize> {
 }
 
 /// Replace everything below `MAX_DEPTH` with its text nodes, without recursing.
+/// Line breaks keep the words of neighbouring blocks apart.
 fn limit_depth(root: &Handle) {
     let mut open = vec![(root.clone(), 0)];
     while let Some((node, depth)) = open.pop() {
@@ -116,7 +119,30 @@ fn limit_depth(root: &Handle) {
             if matches!(child.data, NodeData::Text { .. }) {
                 texts.push(child);
             } else {
+                let separate = is_block(&child)
+                    || matches!(
+                        name(&child),
+                        Some(
+                            "br" | "td"
+                                | "th"
+                                | "dt"
+                                | "dd"
+                                | "section"
+                                | "article"
+                                | "blockquote"
+                                | "pre"
+                        )
+                    );
+                let line_break = || {
+                    separate.then(|| {
+                        Node::new(NodeData::Text {
+                            contents: RefCell::new("\n".into()),
+                        })
+                    })
+                };
+                below.extend(line_break());
                 below.extend(child.children.borrow().iter().rev().cloned());
+                below.extend(line_break());
             }
         }
         *node.children.borrow_mut() = texts;
@@ -631,13 +657,11 @@ impl Writer<'_> {
         if self.inline {
             return self.code(node);
         }
-        let code = node
-            .children
-            .borrow()
-            .iter()
-            .find(|c| name(c) == Some("code") && !excluded(c))
-            .cloned();
-        let source = code.as_ref().unwrap_or(node);
+        let children = node.children.borrow();
+        let is_code = |c: &Handle| name(c) == Some("code") && !excluded(c);
+        let first = children.iter().position(is_code);
+        let last = children.iter().rposition(is_code);
+        let source = first.map_or(node, |i| &children[i]);
         let language = attr(source, "class")
             .or_else(|| attr(node, "class"))
             .and_then(|classes| {
@@ -652,7 +676,13 @@ impl Writer<'_> {
             .or_else(|| attr(source, "data-language"))
             .unwrap_or_default();
         let mut raw = String::new();
-        collect_text(source, &mut raw, true);
+        for (i, child) in children.iter().enumerate() {
+            // Indentation of the `<code>` tags themselves is not code.
+            let outside = first.is_some_and(|first| i < first) || last.is_some_and(|last| i > last);
+            if !(outside && is_blank(child)) {
+                collect_text(child, &mut raw, true);
+            }
+        }
         let raw = raw.trim_matches('\n');
         let mut fence = "```".to_owned();
         while raw.contains(&fence) {
@@ -821,6 +851,10 @@ fn end_line(out: &mut String) {
     }
 }
 
+fn is_blank(node: &Handle) -> bool {
+    matches!(&node.data, NodeData::Text { contents } if contents.borrow().trim().is_empty())
+}
+
 fn is_block(node: &Handle) -> bool {
     name(node).is_some_and(|tag| BLOCKS.contains(&tag))
 }
@@ -834,6 +868,9 @@ fn has_block(node: &Handle) -> bool {
 
 /// The TeX annotation inside a `<math>` element.
 fn tex(node: &Handle) -> Option<String> {
+    if excluded(node) {
+        return None;
+    }
     if name(node) == Some("annotation")
         && attr(node, "encoding").as_deref() == Some("application/x-tex")
     {
@@ -1103,6 +1140,47 @@ mod tests {
         }
         let list = "<ul><li>".repeat(1_000) + "deep";
         assert!(md(&list).ends_with("deep"));
+    }
+
+    #[test]
+    fn blocks_below_the_depth_limit_stay_separate() {
+        let html =
+            "<div>".repeat(300) + "<p>one</p><p>t<b>w</b>o</p><section>three</section>four<br>five";
+        assert_eq!(md(&html), "one two three four five");
+    }
+
+    #[test]
+    fn every_code_element_in_a_block_is_kept() {
+        for (html, expected) in [
+            (
+                "<pre><code class=\"language-js\">a\n</code><code>b</code></pre>",
+                "```js\na\nb\n```",
+            ),
+            (
+                "<pre>\n  <code>a</code>\n  <code>b</code>\n</pre>",
+                "```\na\n  b\n```",
+            ),
+            (
+                "<pre><code data-md-ignore>no</code><code class=\"lang-sh\">b</code></pre>",
+                "```sh\nb\n```",
+            ),
+            ("<pre>\n  <code>  a</code>\n</pre>", "```\n  a\n```"),
+        ] {
+            assert_eq!(md(html), expected, "{html}");
+        }
+    }
+
+    #[test]
+    fn ignored_tex_annotations_are_not_used() {
+        let tex = |outer: &str, inner: &str| {
+            md(&format!(
+                "<p>k <math><semantics {outer}><annotation encoding=\"application/x-tex\" {inner}>\
+                 omit-this</annotation></semantics></math></p>"
+            ))
+        };
+        assert_eq!(tex("", ""), "k $omit-this$");
+        assert_eq!(tex("data-md-ignore", ""), "k");
+        assert_eq!(tex("", "hidden"), "k");
     }
 
     #[test]
