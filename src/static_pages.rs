@@ -34,7 +34,14 @@ struct Manifest {
 #[derive(Serialize, Deserialize)]
 struct Document {
     digest: String,
+    /// Digest of the Markdown rendition, stored as `<digest>.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    markdown: Option<String>,
     headers: Vec<(String, Vec<u8>)>,
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn reusable_headers(headers: &HeaderMap) -> bool {
@@ -97,7 +104,7 @@ impl App {
             public_url: public_url.to_string(),
             pages: BTreeMap::new(),
         };
-        let router = app.try_into_router(public_url)?;
+        let router = app.try_into_router(public_url.clone())?;
         fs::create_dir_all(dir)?;
         for path in discovered.union(&requested) {
             let path = path.as_str();
@@ -133,15 +140,33 @@ impl App {
             let bytes = to_bytes(body, usize::MAX).await.map_err(io::Error::other)?;
             let digest = format!("{:x}", Sha256::digest(&bytes));
             publish(dir, &format!("{digest}.html"), &bytes)?;
+            let markdown = match std::str::from_utf8(&bytes) {
+                Ok(html) => {
+                    let page = crate::markdown::convert(
+                        html,
+                        &public_url.join(path).map_err(io::Error::other)?,
+                    );
+                    let text = page + "\n";
+                    let md_digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+                    publish(dir, &format!("{md_digest}.md"), text.as_bytes())?;
+                    Some(md_digest)
+                }
+                Err(_) => None,
+            };
             let headers = parts
                 .headers
                 .iter()
                 .filter(|(name, _)| **name != header::CONTENT_LENGTH)
                 .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
                 .collect();
-            manifest
-                .pages
-                .insert(path.to_owned(), Document { digest, headers });
+            manifest.pages.insert(
+                path.to_owned(),
+                Document {
+                    digest,
+                    markdown,
+                    headers,
+                },
+            );
         }
         publish(dir, "manifest.json", &serde_json::to_vec(&manifest)?)
     }
@@ -205,7 +230,7 @@ impl Documents {
     ) -> io::Result<Self> {
         let mut pages = BTreeMap::new();
         for (path, doc) in manifest.pages {
-            if doc.digest.len() != 64 || !doc.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !valid_digest(&doc.digest) || !doc.markdown.as_deref().is_none_or(valid_digest) {
                 return Err(io::Error::other("invalid static document digest"));
             }
             let (file, size) = source(&doc.digest)?;

@@ -5,6 +5,7 @@ mod app;
 mod assets;
 #[cfg(feature = "handlers")]
 pub mod handler;
+mod markdown;
 mod metadata;
 mod redirect;
 mod revalidation;
