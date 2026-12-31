@@ -2076,7 +2076,7 @@ dependencies = [
 
 [[package]]
 name = "rustjx"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
