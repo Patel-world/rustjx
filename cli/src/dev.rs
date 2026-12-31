@@ -1,6 +1,7 @@
 //! Watch an application, rebuild it and restart its server until interrupted.
 use std::{
     collections::BTreeMap,
+    env,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
@@ -9,6 +10,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::{Result, build, error, packages, prerender};
@@ -83,7 +85,26 @@ fn ignored(name: &OsStr) -> bool {
         || IGNORED_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
-fn scan(path: &Path, files: &mut Snapshot) {
+/// The target directory Cargo reports, as a path `snapshot` walks, when it is
+/// inside the application. `CARGO_TARGET_DIR` or Cargo configuration may name
+/// it anything, so its contents cannot be ignored by name.
+fn target_directory() -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        target_directory: PathBuf,
+    }
+
+    let output = Command::new("cargo")
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .output()
+        .ok()?;
+    let metadata: Metadata = serde_json::from_slice(&output.stdout).ok()?;
+    let root = env::current_dir().ok()?;
+    let inside = metadata.target_directory.strip_prefix(root).ok()?;
+    Some(Path::new(".").join(inside))
+}
+
+fn scan(path: &Path, target: Option<&Path>, files: &mut Snapshot) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
@@ -96,7 +117,7 @@ fn scan(path: &Path, files: &mut Snapshot) {
         files.insert(path.to_path_buf(), stamp(&meta));
         return;
     }
-    if !meta.is_dir() {
+    if !meta.is_dir() || Some(path) == target {
         return;
     }
     let Ok(entries) = fs::read_dir(path) else {
@@ -105,12 +126,12 @@ fn scan(path: &Path, files: &mut Snapshot) {
     for entry in entries.flatten() {
         let path = entry.path();
         if !ignored(&entry.file_name()) {
-            scan(&path, files);
+            scan(&path, target, files);
         }
     }
 }
 
-fn snapshot() -> Snapshot {
+fn snapshot(target: Option<&Path>) -> Snapshot {
     let mut files = Snapshot::new();
     let Ok(entries) = fs::read_dir(".") else {
         return files;
@@ -119,7 +140,7 @@ fn snapshot() -> Snapshot {
         let name = entry.file_name();
         let path = entry.path();
         if !ignored(&name) {
-            scan(&path, &mut files);
+            scan(&path, target, &mut files);
         }
     }
     // A root config may be a symlink to a file outside the scanned tree.
@@ -177,13 +198,17 @@ fn check_child(child: &mut Option<Child>) {
     }
 }
 
-fn wait_for_change(previous: &Snapshot, child: &mut Option<Child>) -> Snapshot {
+fn wait_for_change(
+    previous: &Snapshot,
+    target: Option<&Path>,
+    child: &mut Option<Child>,
+) -> Snapshot {
     loop {
         if signal::terminated() {
             return previous.clone();
         }
         check_child(child);
-        let next = snapshot();
+        let next = snapshot(target);
         if &next != previous {
             let mut last = next;
             let mut deadline = Instant::now() + SETTLE_TIME;
@@ -195,7 +220,7 @@ fn wait_for_change(previous: &Snapshot, child: &mut Option<Child>) -> Snapshot {
                     return last;
                 }
                 thread::sleep(Duration::from_millis(30));
-                let now = snapshot();
+                let now = snapshot(target);
                 if now != last {
                     last = now;
                     deadline = Instant::now() + SETTLE_TIME;
@@ -278,15 +303,18 @@ fn rebuild(installed: &mut Option<Fingerprint>) -> Result<Option<String>> {
 
 fn rebuild_until_stable(
     current: &mut Snapshot,
+    target: &mut Option<PathBuf>,
     installed: &mut Option<Fingerprint>,
 ) -> Result<Option<String>> {
     loop {
         if signal::terminated() {
             return Ok(None);
         }
-        let before = snapshot();
+        // Resolved for every build, so an edit to Cargo's configuration applies.
+        *target = target_directory().or(target.take());
+        let before = snapshot(target.as_deref());
         let result = rebuild(installed);
-        let after = snapshot();
+        let after = snapshot(target.as_deref());
         *current = after;
         if signal::terminated() {
             return Ok(None);
@@ -328,9 +356,10 @@ pub fn run() -> Result<()> {
     let mut generation = 0u64;
     let mut child = None;
     let mut installed = None;
-    let mut current = snapshot();
+    let mut current = Snapshot::new();
+    let mut target = None;
     while !signal::terminated() {
-        let result = rebuild_until_stable(&mut current, &mut installed);
+        let result = rebuild_until_stable(&mut current, &mut target, &mut installed);
         if signal::terminated() {
             break;
         }
@@ -355,7 +384,7 @@ pub fn run() -> Result<()> {
                 eprintln!("dev: build failed: {cause}\ndev: waiting for changes...");
             }
         }
-        current = wait_for_change(&current, &mut child);
+        current = wait_for_change(&current, target.as_deref(), &mut child);
     }
     stop_child(&mut child);
     Ok(())

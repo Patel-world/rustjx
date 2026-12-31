@@ -205,7 +205,7 @@ if [ "$1" = "metadata" ]; then
     echo "error: simulated manifest failure" >&2
     exit 1
   fi
-  printf '{"packages":[{"id":"root","name":"dev-fixture","manifest_path":"%s/Cargo.toml","metadata":{},"default_run":null},{"id":"engine","name":"rustjx","manifest_path":"%s/engine/Cargo.toml","metadata":{"rustjx":{"static_html_protocol":1}}}],"resolve":{"root":"root","nodes":[{"id":"root","dependencies":["engine"]}]}}' "$PWD" "$PWD"
+  printf '{"packages":[{"id":"root","name":"dev-fixture","manifest_path":"%s/Cargo.toml","metadata":{},"default_run":null},{"id":"engine","name":"rustjx","manifest_path":"%s/engine/Cargo.toml","metadata":{"rustjx":{"static_html_protocol":1}}}],"resolve":{"root":"root","nodes":[{"id":"root","dependencies":["engine"]}]},"target_directory":"%s"}' "$PWD" "$PWD" "$PWD/${CARGO_TARGET_DIR:-target}"
   exit 0
 fi
 if [ "$1" = "build" ]; then
@@ -213,6 +213,8 @@ if [ "$1" = "build" ]; then
     echo "error[E0425]: simulated compile failure" >&2
     exit 1
   fi
+  mkdir -p "${CARGO_TARGET_DIR:-target}"
+  echo built >> "${CARGO_TARGET_DIR:-target}/artifact"
   printf '{"reason":"compiler-artifact","target":{"kind":["bin"]},"executable":"%s/fake-server"}\n' "$PWD"
   exit 0
 fi
@@ -290,6 +292,10 @@ PY
 }
 
 fn start_dev(dir: &Path, cache: &Path, log: &Path) -> Dev {
+    start_dev_with(dir, cache, log, &[])
+}
+
+fn start_dev_with(dir: &Path, cache: &Path, log: &Path, variables: &[(&str, &str)]) -> Dev {
     let bin = dir.join("bin");
     let file = fs::File::create(log).unwrap();
     let path = format!(
@@ -303,6 +309,8 @@ fn start_dev(dir: &Path, cache: &Path, log: &Path) -> Dev {
         .env("PATH", path)
         .env("CARGO_HOME", cache)
         .env("FAKE_RUN_MARKER", cache.join("ran-via-cargo"))
+        .env_remove("CARGO_TARGET_DIR")
+        .envs(variables.iter().copied())
         .stdout(Stdio::from(file.try_clone().unwrap()))
         .stderr(Stdio::from(file))
         .process_group(0)
@@ -480,5 +488,28 @@ fn dev_recovers_from_an_invalid_manifest_at_startup() {
         dev.0.try_wait().unwrap().is_none(),
         "dev exited after manifest repair"
     );
+    dev.stop();
+}
+
+#[test]
+fn dev_ignores_a_custom_cargo_target_directory() {
+    let app = fixture();
+    let dir = app.path();
+    let cache = dir.to_path_buf().with_extension("cache");
+    let log = dir.join("dev.log");
+    let mut dev = start_dev_with(dir, &cache, &log, &[("CARGO_TARGET_DIR", "build-cache")]);
+
+    let port = wait_port(dir);
+    wait_for(port, "/", "Hello one");
+    assert!(dir.join("build-cache/artifact").is_file());
+    let first = generation(port);
+
+    fs::write(
+        dir.join("app/page.tsx"),
+        "export default function Home() { return <main>Hello two</main>; }\n",
+    )
+    .unwrap();
+    wait_generation(port, &first);
+    wait_for(port, "/", "Hello two");
     dev.stop();
 }
