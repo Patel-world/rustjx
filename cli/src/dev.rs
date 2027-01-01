@@ -289,7 +289,38 @@ fn preflight() -> Result<()> {
     Ok(())
 }
 
-fn rebuild(installed: &mut Option<Fingerprint>) -> Result<Option<String>> {
+/// Windows locks the executable of a running process against deletion, but not
+/// against renaming. Move the server's executable aside so that Cargo can write
+/// the new one while the old server keeps answering requests.
+#[cfg(windows)]
+fn set_aside(executable: &Path) {
+    let old = executable.with_extension("old.exe");
+    // A file that cannot be removed is the running server, moved by an earlier
+    // build. The executable Cargo is about to replace is then not in use.
+    if old.exists() && fs::remove_file(&old).is_err() {
+        return;
+    }
+    let _ = fs::rename(executable, old);
+}
+
+/// Put the executable back when a failed build produced no replacement.
+#[cfg(windows)]
+fn restore(executable: &Path) {
+    if !executable.exists() {
+        let _ = fs::rename(executable.with_extension("old.exe"), executable);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_aside(_: &Path) {}
+
+#[cfg(not(windows))]
+fn restore(_: &Path) {}
+
+fn rebuild(
+    installed: &mut Option<Fingerprint>,
+    executable: &mut Option<PathBuf>,
+) -> Result<Option<String>> {
     let fingerprint = dependency_fingerprint()?;
     if installed.as_ref() != Some(&fingerprint) {
         packages::prepare(packages::Dependencies::Install)?;
@@ -297,7 +328,14 @@ fn rebuild(installed: &mut Option<Fingerprint>) -> Result<Option<String>> {
     }
     build::assets(packages::Dependencies::Installed, false)?;
     let (_, _, binary) = crate::project()?;
-    prerender::compile_dev(binary.as_deref())?;
+    if let Some(executable) = executable.as_deref() {
+        set_aside(executable);
+    }
+    let compiled = prerender::compile_dev(binary.as_deref());
+    if let Some(executable) = executable.as_deref() {
+        restore(executable);
+    }
+    *executable = Some(compiled?);
     Ok(binary)
 }
 
@@ -305,6 +343,7 @@ fn rebuild_until_stable(
     current: &mut Snapshot,
     target: &mut Option<PathBuf>,
     installed: &mut Option<Fingerprint>,
+    executable: &mut Option<PathBuf>,
 ) -> Result<Option<String>> {
     loop {
         if signal::terminated() {
@@ -313,7 +352,7 @@ fn rebuild_until_stable(
         // Resolved for every build, so an edit to Cargo's configuration applies.
         *target = target_directory().or(target.take());
         let before = snapshot(target.as_deref());
-        let result = rebuild(installed);
+        let result = rebuild(installed, executable);
         let after = snapshot(target.as_deref());
         *current = after;
         if signal::terminated() {
@@ -358,8 +397,10 @@ pub fn run() -> Result<()> {
     let mut installed = None;
     let mut current = Snapshot::new();
     let mut target = None;
+    let mut executable = None;
     while !signal::terminated() {
-        let result = rebuild_until_stable(&mut current, &mut target, &mut installed);
+        let result =
+            rebuild_until_stable(&mut current, &mut target, &mut installed, &mut executable);
         if signal::terminated() {
             break;
         }
@@ -388,4 +429,47 @@ pub fn run() -> Result<()> {
     }
     stop_child(&mut child);
     Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_executable_can_be_replaced_or_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("server.exe");
+        let system = env::var_os("SystemRoot").unwrap();
+        fs::copy(
+            Path::new(&system).join("System32").join("ping.exe"),
+            &executable,
+        )
+        .unwrap();
+        let mut server = Command::new(&executable)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let locked = fs::remove_file(&executable).is_err();
+
+        // A failed build leaves the running executable under its own name.
+        set_aside(&executable);
+        let moved = !executable.exists();
+        restore(&executable);
+        let restored = executable.exists();
+
+        // Two builds in a row, without a server restart between them.
+        set_aside(&executable);
+        fs::write(&executable, "first build").unwrap();
+        set_aside(&executable);
+        let replaced = fs::remove_file(&executable);
+        let running = server.try_wait().unwrap().is_none();
+
+        let _ = server.kill();
+        let _ = server.wait();
+        assert!(locked, "Windows should lock a running executable");
+        assert!(moved && restored);
+        replaced.unwrap();
+        assert!(running);
+    }
 }
