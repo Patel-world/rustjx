@@ -12,6 +12,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{MethodRouter, any, get},
 };
+use futures_util::FutureExt;
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use url::Url;
@@ -527,7 +528,8 @@ impl App {
         };
         let pages = router
             .fallback(|page: Page| async move { page.not_found().await })
-            .with_state(site.clone());
+            .with_state(site.clone())
+            .layer(axum::middleware::from_fn(catch_panic));
         // The reload endpoint exists only while a dev generation is configured,
         // so applications can register their own route at that path in production.
         let mut engine = self.engine;
@@ -986,6 +988,15 @@ impl HtmlWorker<'_> {
     }
 }
 
+/// Answer with a 500 when a page loader panics, instead of closing the
+/// connection without a response. The panic hook has already logged the cause.
+async fn catch_panic(request: Request, next: axum::middleware::Next) -> Response {
+    std::panic::AssertUnwindSafe(next.run(request))
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| server_error("a page loader panicked"))
+}
+
 fn server_error(error: impl std::fmt::Display) -> Response {
     eprintln!("RustJX SSR: {error}");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -1222,6 +1233,35 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+        });
+    }
+
+    #[test]
+    fn a_page_loader_panic_returns_a_500_and_keeps_other_pages_working() {
+        use tower::ServiceExt;
+        async fn broken(_: Page) -> Response {
+            panic!("test loader")
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let assets = Assets {
+                pages: &["/broken", "/works"],
+                ..ASSETS
+            };
+            let router = App::new("en", assets)
+                .page("/broken", broken)
+                .page("/works", |_: Page| async { "works" })
+                .into_router(Url::parse("https://example.test").unwrap());
+            for (path, status) in [
+                ("/broken", StatusCode::INTERNAL_SERVER_ERROR),
+                ("/works", StatusCode::OK),
+            ] {
+                let response = router
+                    .clone()
+                    .oneshot(request(path, "text/html"))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status, "{path}");
+            }
         });
     }
 
