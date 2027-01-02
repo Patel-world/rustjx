@@ -463,6 +463,13 @@ mod tests {
         fs::write(&executable, "first build").unwrap();
         set_aside(&executable);
         let replaced = fs::remove_file(&executable);
+
+        // When nothing needs compiling, Cargo links the executable to the file
+        // that is still running. The next build has to get past that too.
+        let old = executable.with_extension("old.exe");
+        fs::hard_link(&old, &executable).unwrap();
+        set_aside(&executable);
+        let linked = !executable.exists() && old.exists();
         let running = server.try_wait().unwrap().is_none();
 
         let _ = server.kill();
@@ -470,6 +477,7 @@ mod tests {
         assert!(locked, "Windows should lock a running executable");
         assert!(moved && restored);
         replaced.unwrap();
+        assert!(linked);
         assert!(running);
     }
 }
