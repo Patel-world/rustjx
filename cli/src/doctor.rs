@@ -1,26 +1,6 @@
-use std::{env, fs, path::Path};
+use std::{fs, path::Path};
 
-use crate::{Result, config::Config, error, packages, typescript_command};
-
-// Even --version can make a rustup proxy install a project-specific toolchain.
-fn on_path(program: &str) -> bool {
-    let binary = format!("{program}{}", env::consts::EXE_SUFFIX);
-    env::var_os("PATH").is_some_and(|paths| {
-        env::split_paths(&paths).any(|dir| {
-            let Ok(meta) = dir.join(&binary).metadata() else {
-                return false;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if meta.permissions().mode() & 0o111 == 0 {
-                    return false;
-                }
-            }
-            meta.is_file()
-        })
-    })
-}
+use crate::{Result, config::Config, error, find_on_path, packages, typescript_command};
 
 enum Dependency {
     Declared,
@@ -110,7 +90,8 @@ pub(super) fn run() -> Result<()> {
     };
 
     for program in ["cargo", "rustc"] {
-        if on_path(program) {
+        // Even --version can make a rustup proxy install a project-specific toolchain.
+        if find_on_path(program).is_some() {
             println!("OK    {program} found on PATH");
         } else {
             fail(&format!(

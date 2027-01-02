@@ -1,4 +1,5 @@
 mod build;
+mod cloud;
 mod config;
 mod dev;
 mod doctor;
@@ -53,11 +54,12 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "check",
     "doctor",
     "dev",
+    "cloud",
     "server-bundle",
     "esbuild",
 ];
 
-const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx check\n       cargo rustjx doctor\n       cargo rustjx dev\n       cargo rustjx server-bundle <input.ts> <output.js> [--runtime=auto|native|nodejs]\n       cargo rustjx esbuild [args...]\n\nCommands:\n  new [project-name]   Create a new RustJX application\n  build                Build the application's client assets\n  check                Type-check the application with its tsconfig.json, emitting no JavaScript\n  doctor               Check local application setup offline without making changes\n  dev                  Watch project files, rebuild, and reload the browser\n  server-bundle        Bundle a trusted TypeScript handler for V8\n  esbuild [args...]    Run the esbuild bundled with RustJX, passing it the arguments\n\ncheck runs the application's own TypeScript compiler. If it is not installed,\nadd it as a dev dependency first, for example: npm install --save-dev typescript";
+const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx check\n       cargo rustjx doctor\n       cargo rustjx dev\n       cargo rustjx cloud install\n       cargo rustjx server-bundle <input.ts> <output.js> [--runtime=auto|native|nodejs]\n       cargo rustjx esbuild [args...]\n\nCommands:\n  new [project-name]   Create a new RustJX application\n  build                Build the application's client assets\n  check                Type-check the application with its tsconfig.json, emitting no JavaScript\n  doctor               Check local application setup offline without making changes\n  dev                  Watch project files, rebuild, and reload the browser\n  cloud install        Install the optional RJX Cloud CLI\n  server-bundle        Bundle a trusted TypeScript handler for V8\n  esbuild [args...]    Run the esbuild bundled with RustJX, passing it the arguments\n\ncheck runs the application's own TypeScript compiler. If it is not installed,\nadd it as a dev dependency first, for example: npm install --save-dev typescript";
 
 fn subcommand_help(command: &str) -> Option<&'static str> {
     Some(match command {
@@ -71,6 +73,9 @@ fn subcommand_help(command: &str) -> Option<&'static str> {
         }
         "dev" => {
             "Usage: cargo rustjx dev\nWatch project files, rebuild the application and reload the browser."
+        }
+        "cloud" | "cloud install" => {
+            "Usage: cargo rustjx cloud install\nInstall the optional RJX Cloud CLI."
         }
         "server-bundle" => {
             "Usage: cargo rustjx server-bundle <input.ts> <output.js> [--runtime=auto|native|nodejs]\nBundle a trusted TypeScript handler for V8."
@@ -86,7 +91,11 @@ fn main() -> ExitCode {
     }
     let command_help = match args.as_slice() {
         [alias, command] if alias == "help" => subcommand_help(command),
+        [alias, command, sub] if alias == "help" => subcommand_help(&format!("{command} {sub}")),
         [command, flag] if matches!(flag.as_str(), "-h" | "--help") => subcommand_help(command),
+        [command, sub, flag] if matches!(flag.as_str(), "-h" | "--help") => {
+            subcommand_help(&format!("{command} {sub}"))
+        }
         _ => None,
     };
     if let Some(help) = command_help {
@@ -123,6 +132,7 @@ fn main() -> ExitCode {
             server_bundle::build(input, output, &mode[10..])
         }
         [cmd] if cmd == "dev" => dev(),
+        [cmd, sub] if cmd == "cloud" && sub == "install" => cloud::install(),
         _ => {
             let mut message = format!("unrecognized arguments\n{HELP}");
             if let Some(command) = args.first().and_then(|arg| suggest_command(arg)) {
@@ -185,6 +195,23 @@ fn prompt_name() -> io::Result<String> {
     }
     let name = name.trim();
     Ok(if name.is_empty() { "my-app" } else { name }.to_owned())
+}
+
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    let binary = format!("{program}{}", env::consts::EXE_SUFFIX);
+    let paths = env::var_os("PATH")?;
+    env::split_paths(&paths).find_map(|dir| {
+        let candidate = dir.join(&binary);
+        let meta = candidate.metadata().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        meta.is_file().then_some(candidate)
+    })
 }
 
 fn run(command: &mut Command) -> io::Result<()> {
