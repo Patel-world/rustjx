@@ -988,13 +988,13 @@ impl HtmlWorker<'_> {
     }
 }
 
-/// Answer with a 500 when a page loader panics, instead of closing the
+/// Answer with a 500 when a page loader or API handler panics, instead of closing the
 /// connection without a response. The panic hook has already logged the cause.
 async fn catch_panic(request: Request, next: axum::middleware::Next) -> Response {
     std::panic::AssertUnwindSafe(next.run(request))
         .catch_unwind()
         .await
-        .unwrap_or_else(|_| server_error("a page loader panicked"))
+        .unwrap_or_else(|_| server_error("a request handler panicked"))
 }
 
 fn server_error(error: impl std::fmt::Display) -> Response {
